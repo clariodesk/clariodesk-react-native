@@ -1,0 +1,22 @@
+{
+  "expo": {
+    "name": "ClarioDesk RN Example",
+    "slug": "clariodesk-rn-example",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "clariodeskexample",
+    "ios": {
+      "bundleIdentifier": "com.clariodesk.example",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Attach photos and videos to your support messages.",
+        "NSCameraUsageDescription": "Take a photo or video to attach to your support messages.",
+        "NSMicrophoneUsageDescription": "Record audio for videos attached to your support messages."
+      }
+    },
+    "android": {
+      "package": "com.clariodesk.example"
+    },
+    "plugins": ["@clariodesk/react-native"]
+  }
+}

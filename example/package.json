@@ -1,0 +1,31 @@
+{
+  "name": "clariodesk-rn-example",
+  "version": "0.0.1",
+  "private": true,
+  "main": "index.js",
+  "scripts": {
+    "start": "expo start --dev-client",
+    "start:go": "expo start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "prebuild": "expo prebuild"
+  },
+  "dependencies": {
+    "@clariodesk/react-native": "file:..",
+    "expo": "~51.0.0",
+    "expo-document-picker": "~12.0.2",
+    "expo-image-manipulator": "~12.0.5",
+    "expo-image-picker": "~15.0.7",
+    "expo-secure-store": "~13.0.0",
+    "lucide-react-native": "^0.400.0",
+    "react": "18.2.0",
+    "react-native": "0.74.5",
+    "react-native-get-random-values": "~1.11.0",
+    "react-native-svg": "^15.2.0"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.24.0",
+    "@types/react": "~18.2.79",
+    "typescript": "~5.3.3"
+  }
+}

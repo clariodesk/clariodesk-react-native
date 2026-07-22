@@ -1,0 +1,19 @@
+# build output
+lib/
+
+# deps
+node_modules/
+
+# native build artifacts
+android/build/
+ios/build/
+ios/Pods/
+
+# example app deps/build are managed inside example/
+example/node_modules/
+example/ios/Pods/
+example/.expo/
+
+# misc
+*.log
+.DS_Store
