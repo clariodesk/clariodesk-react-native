@@ -2,8 +2,8 @@
 
 In-app support for React Native — embed support conversations in your app with a
 few method calls, or drop in the prebuilt chat UI. Mirrors the
-[Flutter SDK](../flutter) 1:1: device-is-identity auth (no JWTs/refresh tokens),
-live updates over Centrifugo/SSE, presence, read receipts, typing, push,
+[Flutter SDK](../flutter) 1:1: device-signed auth plus optional verified
+identity, live updates over one-time-grant SSE, presence, read receipts, typing, push,
 attachments, and CSAT.
 
 Two integration modes, one install:
@@ -27,7 +27,7 @@ Works across the widest surface — no fork crashes; every fork can chat.
 |---|---|---|---|
 | Device key | ✅ Secure Enclave / Keystore | ✅ (via config plugin) | ⚠️ software P-256 fallback |
 | Secure storage | ✅ `react-native-keychain` | ✅ `expo-secure-store` | ✅ `expo-secure-store` |
-| Realtime (Centrifugo + SSE) | ✅ | ✅ | ✅ |
+| Realtime (one-time-grant SSE) | ✅ | ✅ | ✅ |
 | Push | ✅ (host Firebase) | ✅ | ⛔ remote push N/A in Go |
 | Attachments | ✅ | ✅ | ✅ (Expo pickers) |
 | Prebuilt UI | ✅ | ✅ | ✅ |
@@ -84,11 +84,12 @@ import 'react-native-get-random-values';
 import { ClarioDesk } from '@clariodesk/react-native';
 
 // 1. Once at app start. First launch generates the device key + registers; later
-//    launches reuse it. Realtime defaults to Centrifugo, falling back to SSE.
+//    launches reuse it. Realtime uses one-time-grant SSE.
 await ClarioDesk.init({ apiKey: 'pk_live_…' });
 
 // 2. After your own auth knows the user (metadata only — the device key is the
-//    real identity, so this grants no access).
+//    real identity, so this grants no access). externalId = your auth's stable
+//    user id (Firebase uid, Clerk user.id) — never a token, never an email.
 await ClarioDesk.identify({ externalId: user.id, email: user.email });
 
 // 3. Writes are imperative + optimistic.
@@ -98,8 +99,9 @@ await ClarioDesk.sendMessage(ticket.id, 'Still happening on 1.4.2');
 // 4. Reads are live. subscribe* returns an unsubscribe function.
 const off = ClarioDesk.subscribeMessages(ticket.id, (messages) => render(messages));
 
-// 5. On sign-out / user switch.
-await ClarioDesk.reset();
+// 5. Verified-identity sign-out / user switch.
+await ClarioDesk.clearIdentity();
+// reset() is reserved for removing/deprovisioning this installation.
 ```
 
 ### React hooks

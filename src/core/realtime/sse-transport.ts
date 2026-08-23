@@ -5,6 +5,7 @@ import type { RealtimeTransport, RealtimeTransportCallbacks } from './transport'
 
 export interface SseTransportOptions {
   endpoint: string;
+  grantProvider?: () => Promise<string>;
   deviceIdProvider: () => Promise<string | null>;
   deviceKey: DeviceKey;
   serverTimestamp: () => number;
@@ -33,6 +34,7 @@ export class SseTransport implements RealtimeTransport {
     this.cb = opts.callbacks;
     this.sse = new SseClient({
       endpoint: opts.endpoint,
+      grantProvider: opts.grantProvider,
       deviceIdProvider: opts.deviceIdProvider,
       deviceKey: opts.deviceKey,
       serverTimestamp: opts.serverTimestamp,

@@ -1,5 +1,6 @@
 import { base64Encode } from './bytes';
 import { requestCanonical } from './canonical';
+import { SDK_VERSION } from './client-context';
 import { randomNonceBase64 } from './rng';
 import { SseEventParser } from './sse-parser';
 import type { DeviceKey } from '../device-key';
@@ -22,6 +23,8 @@ export type XhrFactory = () => MinimalXhr;
 
 export interface SseClientOptions {
   endpoint: string;
+  /** Production identity-v1 path: mint a fresh one-time credential per connect. */
+  grantProvider?: () => Promise<string>;
   deviceIdProvider: () => Promise<string | null>;
   deviceKey: DeviceKey;
   /** Current `localTime + offset` in unix seconds, shared with the REST path. */
@@ -153,23 +156,35 @@ export class SseClient {
   }
 
   private async connectOnce(): Promise<void> {
-    const deviceId = await this.opts.deviceIdProvider();
-    if (deviceId == null || this.stopped) return;
-
     const url = new URL(this.opts.endpoint);
-    const pathAndQuery = url.pathname + url.search;
-    const ts = this.opts.serverTimestamp().toString();
-    const nonce = randomNonceBase64();
-    const canonical = requestCanonical({
-      method: 'GET',
-      pathAndQuery,
-      timestamp: ts,
-      nonce,
-      contentType: '',
-      bodyHashHex: '',
-    });
-    const signature = await this.opts.deviceKey.sign(canonical);
-    if (this.stopped) return;
+    let deviceId: string | null = null;
+    let ts = '';
+    let nonce = '';
+    let signature: Uint8Array | null = null;
+    if (this.opts.grantProvider != null) {
+      const grant = await this.opts.grantProvider();
+      if (this.stopped) return;
+      url.search = '';
+      url.searchParams.set('grant', grant);
+    } else {
+      // Legacy test/backward-compatibility path. Production uses only the
+      // one-time grant above so reconnects never replay signature material.
+      deviceId = await this.opts.deviceIdProvider();
+      if (deviceId == null || this.stopped) return;
+      const pathAndQuery = url.pathname + url.search;
+      ts = this.opts.serverTimestamp().toString();
+      nonce = randomNonceBase64();
+      const canonical = requestCanonical({
+        method: 'GET',
+        pathAndQuery,
+        timestamp: ts,
+        nonce,
+        contentType: '',
+        bodyHashHex: '',
+      });
+      signature = await this.opts.deviceKey.sign(canonical);
+      if (this.stopped) return;
+    }
 
     const xhr = this.xhrFactory();
     this.activeXhr = xhr;
@@ -210,8 +225,7 @@ export class SseClient {
             // realigned us); anything else just backs off.
             if (
               xhr.status === 401 &&
-              xhr.getResponseHeader('X-ClarioDesk-Auth-Error') ===
-                'invalid_device'
+              xhr.getResponseHeader('X-ClarioDesk-Auth-Error') === 'invalid_device'
             ) {
               try {
                 this.opts.onFatal?.();
@@ -258,15 +272,18 @@ export class SseClient {
       xhr.onerror = finish;
 
       try {
-        xhr.open('GET', this.opts.endpoint);
+        xhr.open('GET', url.toString());
         xhr.setRequestHeader('Accept', 'text/event-stream');
         xhr.setRequestHeader('Cache-Control', 'no-cache');
-        xhr.setRequestHeader('X-ClarioDesk-Device', deviceId);
-        xhr.setRequestHeader('X-ClarioDesk-Timestamp', ts);
-        xhr.setRequestHeader('X-ClarioDesk-Nonce', nonce);
-        xhr.setRequestHeader('X-ClarioDesk-Signature', base64Encode(signature));
-        const last = this.parser.lastEventId;
-        if (last != null) xhr.setRequestHeader('Last-Event-ID', last);
+        xhr.setRequestHeader('X-ClarioDesk-SDK', `react-native/${SDK_VERSION}`);
+        if (this.opts.grantProvider == null && deviceId != null && signature != null) {
+          xhr.setRequestHeader('X-ClarioDesk-Device', deviceId);
+          xhr.setRequestHeader('X-ClarioDesk-Timestamp', ts);
+          xhr.setRequestHeader('X-ClarioDesk-Nonce', nonce);
+          xhr.setRequestHeader('X-ClarioDesk-Signature', base64Encode(signature));
+          const last = this.parser.lastEventId;
+          if (last != null) xhr.setRequestHeader('Last-Event-ID', last);
+        }
         xhr.send();
       } catch {
         finish();

@@ -1,9 +1,5 @@
 import { ClarioDeskCore } from '../core/clariodesk-core';
-import type {
-  ClarioDeskConnectionState,
-  ConversationSyncState,
-  Message,
-} from '../core/models';
+import type { ClarioDeskConnectionState, ConversationSyncState, Message } from '../core/models';
 import { SseClient, type MinimalXhr } from '../core/sse-client';
 import { SoftwareDeviceKey } from '../device-key/software-device-key';
 import { InMemorySecureStorage } from '../storage/secure-storage';
@@ -73,6 +69,7 @@ function makeFetch() {
     if (path === '/v1/sdk/devices/challenge')
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/realtime/connect-grant') return json({ grant: 'grant_test' });
     if (path === '/v1/sdk/tickets' && method === 'GET')
       return json({ tickets: [ticketJson()], agentsOnline: false });
     if (path === '/v1/sdk/devices/revoke') return new Response(null, { status: 204, headers });
@@ -140,12 +137,7 @@ describe('realtime connection + sync state', () => {
     sockets[sockets.length - 1]!.connect();
     await flush();
 
-    expect(dedupe(states)).toEqual([
-      'connecting',
-      'connected',
-      'reconnecting',
-      'connected',
-    ]);
+    expect(dedupe(states)).toEqual(['connecting', 'connected', 'reconnecting', 'connected']);
   });
 
   it('syncStream: loading → live, → stale on a drop, → live after reconnect catch-up', async () => {
@@ -206,11 +198,37 @@ describe('realtime connection + sync state', () => {
           body: 'live reply',
           createdAt: ISO,
         },
-      })
+      }),
     );
     await flush();
 
     expect(latest.some((m) => m.id === 'srv-1' && m.body === 'live reply')).toBe(true);
+  });
+
+  it('silently skips a future SSE event kind', async () => {
+    const sockets: FakeSocket[] = [];
+    await bootSse(() => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    });
+
+    let latest: Message[] = [];
+    core.subscribeMessages('t1', (messages) => (latest = messages));
+    await waitFor(() => sockets.length >= 1);
+    sockets[0]!.connect();
+    await waitFor(() => latest.length >= 0);
+    const before = latest;
+
+    sockets[0]!.push(
+      JSON.stringify({
+        kind: 'ticket.some_future_event',
+        futureField: { nested: true },
+      }),
+    );
+    await flush();
+
+    expect(latest).toBe(before);
   });
 });
 

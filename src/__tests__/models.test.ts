@@ -115,7 +115,7 @@ describe('ticketFromJson', () => {
     expect(hasCsat(full)).toBe(true);
   });
 
-  it('falls back to safe defaults on unknown enum values', () => {
+  it('maps future enum values to explicit unknown fallbacks', () => {
     const t = ticketFromJson({
       id: 't1',
       type: 'weird',
@@ -126,13 +126,31 @@ describe('ticketFromJson', () => {
       lastMessageAt: ISO,
       lastMessageAuthor: 'martian',
     });
-    expect(t.type).toBe('ticket');
-    expect(t.status).toBe('open');
-    expect(t.lastMessageAuthor).toBe('end_user');
+    expect(t.type).toBe('unknown');
+    expect(t.status).toBe('unknown');
+    expect(t.lastMessageAuthor).toBe('unknown');
   });
 });
 
 describe('messageFromJson', () => {
+  it('keeps future author and attachment kinds readable', () => {
+    const m = messageFromJson({
+      id: 'm-future',
+      ticketId: 't1',
+      authorType: 'future_author',
+      body: 'hello',
+      createdAt: ISO,
+      futureField: true,
+      attachments: [
+        { id: 'a-future', kind: 'future_kind', futureField: true },
+        { id: 'a-legacy', kind: 'screenshot' },
+      ],
+    });
+    expect(m.authorType).toBe('unknown');
+    expect(m.attachments[0]?.kind).toBe('unknown');
+    expect(m.attachments[1]?.kind).toBe('file');
+  });
+
   it('parses seq + attachments and defaults the local-only flags', () => {
     const m = messageFromJson({
       id: 'm1',

@@ -1,10 +1,6 @@
-import { collectClientContext, type DeviceInfoProvider } from './client-context';
+import { SDK_VERSION, collectClientContext, type DeviceInfoProvider } from './client-context';
 import { ClarioDeskError } from './errors';
-import type {
-  ClarioDeskDiagnostics,
-  DiagnosticCallback,
-  DiagnosticLevel,
-} from './errors';
+import type { ClarioDeskDiagnostics, DiagnosticCallback, DiagnosticLevel } from './errors';
 import {
   IMAGE_JPEG_QUALITY,
   IMAGE_MAX_EDGE,
@@ -25,11 +21,7 @@ import {
   outgoingAttachmentStub,
   ticketFromJson,
 } from './models';
-import {
-  type CentrifugeFactory,
-  CentrifugoTransport,
-  defaultCentrifugeFactory,
-} from './realtime/centrifugo-transport';
+import type { CentrifugeFactory } from './realtime/centrifugo-transport';
 import { SseTransport } from './realtime/sse-transport';
 import type { RealtimeTransport, RealtimeTransportCallbacks } from './realtime/transport';
 import {
@@ -42,20 +34,18 @@ import {
 import { ReplaySubject } from './replay-subject';
 import { uuidV4 } from './rng';
 import { SignedClient } from './signed-client';
+import type { IdentityMode, IdentityTokenProvider } from './identity';
 import { type XhrFactory } from './sse-client';
 import {
-  type DeviceKey,
-  type DevicePlatform,
-  selectDeviceKey,
-} from '../device-key';
-import {
-  type SecureStorage,
-  defaultSecureStorage,
-} from '../storage/secure-storage';
+  DEFAULT_SDK_RUNTIME_CONFIG,
+  type SdkFeatureFlags,
+  type SdkNotice,
+  type SdkRuntimeConfig,
+} from './sdk-config';
+import { type DeviceKey, type DevicePlatform, selectDeviceKey } from '../device-key';
+import { type SecureStorage, defaultSecureStorage } from '../storage/secure-storage';
 
 const DEFAULT_BASE_URL = 'https://api.clariodesk.com';
-const CLARIO_SDK_VERSION = '0.1.1';
-
 /** Self-heal window for a stuck agent-typing indicator (matches Flutter). */
 const AGENT_TYPING_TTL_MS = 6000;
 
@@ -120,6 +110,9 @@ export interface InitOptions {
    * bootstrap and re-registers on rotation. Null/absent → realtime-only.
    */
   pushTokenProvider?: PushTokenProvider;
+  /** Verified-identity proof source. Called with the RFC 7638 thumbprint of
+   * this SDK installation's P-256 device key. */
+  identityTokenProvider?: IdentityTokenProvider;
   /**
    * Attachment seams. The host injects a picker (to pick files) + an image
    * normalizer (JPEG); the uploader defaults to an XHR uploader. All optional —
@@ -210,7 +203,9 @@ const OUTBOX_KEY = 'clariodesk:outbox';
 function detectPlatform(): DevicePlatform {
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { Platform } = require('react-native') as { Platform?: { OS?: string } };
+    const { Platform } = require('react-native') as {
+      Platform?: { OS?: string };
+    };
     return Platform?.OS === 'ios' ? 'ios' : 'android';
   } catch {
     // Node / unknown — pick a valid wire value; the host shouldn't run here.
@@ -219,9 +214,7 @@ function detectPlatform(): DevicePlatform {
 }
 
 function sortTickets(list: Ticket[]): Ticket[] {
-  return [...list].sort(
-    (a, b) => b.lastMessageAt.getTime() - a.lastMessageAt.getTime()
-  );
+  return [...list].sort((a, b) => b.lastMessageAt.getTime() - a.lastMessageAt.getTime());
 }
 
 function sortMessages(list: Message[]): Message[] {
@@ -263,6 +256,7 @@ export class ClarioDeskCore {
 
   // Push (host owns the messaging plugin; the SDK owns the contract).
   private pushTokenProvider?: PushTokenProvider;
+  private identityTokenProvider?: IdentityTokenProvider;
   private registeredToken: string | null = null;
   private tokenRefreshUnsub: (() => void) | null = null;
   private readonly pushOpened = new PushOpenedEmitter();
@@ -276,9 +270,8 @@ export class ClarioDeskCore {
 
   private transport: RealtimeTransport | null = null;
   private transportRunner: Promise<void> | null = null;
+  private deferredRealtimeStartGeneration: number | null = null;
   private connState: ClarioDeskConnectionState = 'connecting';
-  private experimentalCentrifugo = true;
-  private centrifugeFactory?: CentrifugeFactory | null;
   /** In-flight bootstrap future. Null between resets AND after a transient
    *  failure (so it can be re-probed — see {@link reprobeBootstrap}). */
   private bootstrap: Promise<void> | null = null;
@@ -332,6 +325,8 @@ export class ClarioDeskCore {
    *  reactive hosts / the pre-built launcher hide their entry point on a
    *  terminal transition and restore it on recovery. */
   private readonly availabilitySubject = new ReplaySubject<boolean>();
+  private readonly noticeSubject = new ReplaySubject<SdkNotice | null>();
+  private runtimeConfig: SdkRuntimeConfig = DEFAULT_SDK_RUNTIME_CONFIG;
   private readonly typingByTicket = new Map<string, ReplaySubject<boolean>>();
   /** Per-ticket self-heal timers that clear a stuck agent-typing indicator. */
   private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -345,6 +340,7 @@ export class ClarioDeskCore {
     // on first render (and a stable reference between transitions).
     this.stateSubject.next({ isInitialized: false, isIdentified: false });
     this.availabilitySubject.next(true);
+    this.noticeSubject.next(null);
   }
 
   get isInitialized(): boolean {
@@ -363,7 +359,7 @@ export class ClarioDeskCore {
     level: DiagnosticLevel,
     code: string,
     message: string,
-    context?: Record<string, unknown>
+    context?: Record<string, unknown>,
   ): void {
     if (level === 'error') {
       this.recentErrorCodes.push(code);
@@ -398,11 +394,11 @@ export class ClarioDeskCore {
       outboxDepth = 0;
     }
     return {
-      sdkVersion: CLARIO_SDK_VERSION,
+      sdkVersion: SDK_VERSION,
       sdkPlatform: 'react-native',
       platform: detectPlatform(),
       connectionState: this.connState,
-      realtimeTransport: this.experimentalCentrifugo ? 'centrifugo' : 'sse',
+      realtimeTransport: 'sse',
       outboxDepth,
       isInitialized: this.isInitialized,
       isIdentified: this.isIdentified,
@@ -424,6 +420,18 @@ export class ClarioDeskCore {
     return this.availabilitySubject.subscribe(listener);
   }
 
+  get currentNotice(): SdkNotice | null {
+    return this.runtimeConfig.notice;
+  }
+
+  subscribeNotice(listener: (notice: SdkNotice | null) => void): () => void {
+    return this.noticeSubject.subscribe(listener);
+  }
+
+  isFeatureEnabled(feature: keyof SdkFeatureFlags): boolean {
+    return this.runtimeConfig.features[feature];
+  }
+
   private setAvailable(v: boolean): void {
     this.available = v;
     this.availabilitySubject.next(v);
@@ -432,7 +440,7 @@ export class ClarioDeskCore {
   /** The media picker for the pre-built UI's attach button, or null if the host
    *  didn't provide one (the attach affordance is then hidden). */
   get attachmentPicker(): MediaPicker | undefined {
-    return this.mediaPicker;
+    return this.runtimeConfig.features.attachments ? this.mediaPicker : undefined;
   }
 
   /** Current lifecycle snapshot (the `useClarioDesk` getSnapshot source). */
@@ -490,11 +498,14 @@ export class ClarioDeskCore {
     this.onDiagnostic = opts.onDiagnostic;
     this.recentErrorCodes.length = 0;
     this.available = true;
+    this.runtimeConfig = DEFAULT_SDK_RUNTIME_CONFIG;
+    this.noticeSubject.next(null);
     this.availabilitySubject.next(true);
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 25_000;
-    this.experimentalCentrifugo = opts.experimentalCentrifugo ?? true;
-    this.centrifugeFactory = opts.centrifugeFactory;
+    // Kept as deprecated input compatibility only. Verified identity v1 uses
+    // one device/epoch-bound transport: one-time-grant SSE.
     this.pushTokenProvider = opts.pushTokenProvider;
+    this.identityTokenProvider = opts.identityTokenProvider;
     this.registeredToken = null;
     this.mediaPicker = opts.attachments?.picker;
     this.imageNormalizer = opts.attachments?.normalizer;
@@ -538,22 +549,37 @@ export class ClarioDeskCore {
    * so it is NOT re-probed. Callers await the returned future.
    */
   private startBootstrap(api: SignedClient): Promise<void> {
-    const boot = api.bootstrap().then(
-      () => {
+    const boot = api
+      .bootstrap()
+      .then(async () => {
+        try {
+          this.runtimeConfig = await api.sdkRuntimeConfig();
+          this.noticeSubject.next(this.runtimeConfig.notice);
+        } catch (error) {
+          if (error instanceof ClarioDeskError && error.code === 'unavailable') {
+            throw error;
+          }
+          // Compatibility controls fail open if an older server or a transient
+          // network error cannot serve config. The next session re-reads it.
+          this.runtimeConfig = DEFAULT_SDK_RUNTIME_CONFIG;
+          this.noticeSubject.next(null);
+        }
         // Register push once the device exists (best-effort, never throws up).
-        void this.registerPush();
-      },
-      (err) => {
+        if (this.runtimeConfig.features.pushRegistration) {
+          void this.registerPush();
+        }
+      })
+      .catch((err) => {
         // Null the future so the offline-at-init re-probe can restart it (B4) —
         // a transient network failure must not leave the SDK permanently inert.
         // A terminal end-state latches instead so we stay quiet-fatal.
         if (this.bootstrap === boot) this.bootstrap = null;
         if (err instanceof ClarioDeskError && err.code === 'unavailable') {
           this.bootstrapTerminal = true;
+          this.setAvailable(false);
         }
         throw err;
-      }
-    );
+      });
     this.bootstrap = boot;
     // Mark handled so a fire-and-forget caller doesn't trip unhandledRejection;
     // awaiters of the returned promise still observe the rejection.
@@ -579,13 +605,103 @@ export class ClarioDeskCore {
 
   async identify(args: {
     externalId?: string;
+    name?: string;
     email?: string;
     traits?: Record<string, unknown>;
+    identityToken?: string;
+    identityMode?: IdentityMode;
   }): Promise<void> {
     const api = await this.ensureReady();
-    await api.identify(args);
-    this.identifyCalled = true;
+    let token: string | undefined = args.identityToken;
+    if (token == null && this.identityTokenProvider != null) {
+      const provided = await this.identityTokenProvider.getToken(await api.deviceThumbprint(), {
+        forceRefresh: false,
+      });
+      if (provided == null) {
+        await this.quarantineIdentityState();
+        this.emitDiagnostic(
+          'error',
+          'identity_token_unavailable',
+          'identity token provider returned no token',
+        );
+        throw new ClarioDeskError('unauthorized', 'identity_token_unavailable');
+      }
+      token = provided;
+    }
+    // Open posture (runtime config): a tokenless identify with an externalId
+    // joins the app-wide claimed customer over the same transition rails a
+    // verified identify uses.
+    const openJoin =
+      token == null &&
+      this.runtimeConfig.openIdentity &&
+      typeof args.externalId === 'string' &&
+      args.externalId.length > 0;
+    try {
+      const thumbprint =
+        token != null && this.identityTokenProvider != null ? await api.deviceThumbprint() : null;
+      await api.identify({
+        ...args,
+        identityToken: token,
+        forceRefreshIdentityToken:
+          args.identityMode === 'oidc' && this.identityTokenProvider != null && thumbprint != null
+            ? () =>
+                this.identityTokenProvider!.getToken(thumbprint, {
+                  forceRefresh: true,
+                })
+            : undefined,
+        openJoin,
+      });
+      this.identifyCalled = true;
+      this.emitState();
+      if (token != null || openJoin) await this.afterIdentityBoundaryChanged();
+    } catch (error) {
+      if (
+        (token != null || openJoin) &&
+        error instanceof ClarioDeskError &&
+        [
+          'identity_token_invalid',
+          'identity_transition_stale',
+          'sdk_identity_upgrade_required',
+        ].includes(error.message)
+      ) {
+        await this.quarantineIdentityState();
+        this.emitDiagnostic('error', error.message, 'verified identity transition failed closed');
+      }
+      if (
+        openJoin &&
+        error instanceof ClarioDeskError &&
+        ['identity_config_changed', 'identity_attach_paused'].includes(
+          error.message,
+        )
+      ) {
+        // The posture flipped under us. Two distinct server answers mean it:
+        // `identity_config_changed` when open was turned off, and
+        // `identity_attach_paused` when new attaches were paused. Both must
+        // refresh, or every later tokenless identify in this session keeps
+        // retrying the join instead of degrading to a label call.
+        try {
+          this.runtimeConfig = await api.sdkRuntimeConfig();
+          this.noticeSubject.next(this.runtimeConfig.notice);
+        } catch {
+          // Best effort — the next session start fetches it again.
+        }
+      }
+      throw error;
+    }
+  }
+
+  async deviceThumbprint(): Promise<string> {
+    return (await this.ensureReady()).deviceThumbprint();
+  }
+
+  async clearIdentity(): Promise<void> {
+    const api = await this.ensureReady();
+    await this.stopRealtimeForIdentityTransition();
+    await this.quarantineIdentityState();
+    await api.clearIdentity();
+    this.identifyCalled = false;
     this.emitState();
+    if (this.foregrounded && this.sessionActive) this.ensureRealtimeOpen();
   }
 
   async createTicket(args: {
@@ -601,7 +717,7 @@ export class ClarioDeskCore {
       clientContext = await collectClientContext(
         this.deviceInfoProvider,
         this.appVersion,
-        this.screenNameProvider
+        this.screenNameProvider,
       );
     } catch {
       clientContext = null;
@@ -610,9 +726,7 @@ export class ClarioDeskCore {
     // optimistic stubs in, so this is inline rather than progress-tracked).
     const attachmentIds: string[] = [];
     for (const att of args.attachments ?? []) {
-      attachmentIds.push(
-        await this.uploadOne(api, { att, localId: newLocalAttachmentId() })
-      );
+      attachmentIds.push(await this.uploadOne(api, { att, localId: newLocalAttachmentId() }));
     }
     const result = await api.createTicket({
       type: args.type ?? 'ticket',
@@ -636,14 +750,16 @@ export class ClarioDeskCore {
     return (await this.ensureReady()).feedbackBoard();
   }
 
-  async feedbackPosts(q: {
-    sort?: string;
-    status?: string;
-    category?: string;
-    search?: string;
-    limit?: number;
-    offset?: number;
-  } = {}) {
+  async feedbackPosts(
+    q: {
+      sort?: string;
+      status?: string;
+      category?: string;
+      search?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ) {
     return (await this.ensureReady()).feedbackPosts(q);
   }
 
@@ -659,11 +775,7 @@ export class ClarioDeskCore {
     return (await this.ensureReady()).unvoteFeedback(id);
   }
 
-  async submitFeedbackPost(args: {
-    title: string;
-    body?: string;
-    category?: string;
-  }) {
+  async submitFeedbackPost(args: { title: string; body?: string; category?: string }) {
     return (await this.ensureReady()).submitFeedbackPost(args);
   }
 
@@ -709,6 +821,46 @@ export class ClarioDeskCore {
     }
   }
 
+  private async afterIdentityBoundaryChanged(): Promise<void> {
+    await this.stopRealtimeForIdentityTransition();
+    await this.quarantineIdentityState();
+    try {
+      await this.fetchTickets();
+    } catch {
+      // The regular prime/reconnect path retries authorized state.
+    }
+    if (this.foregrounded && this.sessionActive) this.ensureRealtimeOpen();
+  }
+
+  private async stopRealtimeForIdentityTransition(): Promise<void> {
+    // A transport may be waiting for bootstrap/config rather than installed in
+    // `transport` yet. Invalidate that deferred start before the first await.
+    this.generation++;
+    this.deferredRealtimeStartGeneration = null;
+    const runner = this.transportRunner;
+    await this.transport?.stop();
+    this.transport = null;
+    this.transportRunner = null;
+    if (runner != null) await runner.catch(() => {});
+  }
+
+  /** Drop all state that could have been authorized under the previous epoch.
+   * The durable outbox is intentionally discarded: its ticket identifiers and
+   * pending attachment bindings cannot cross an account boundary safely. */
+  private async quarantineIdentityState(): Promise<void> {
+    this.generation++;
+    this.tickets.next([]);
+    this.messagesByTicket.forEach((subject) => subject.clearListeners());
+    this.messagesByTicket.clear();
+    this.fetchedThreads.clear();
+    this.primingTickets = null;
+    this.primingMessages.clear();
+    this.ticketViewers.clear();
+    if (this.secureStorage != null) {
+      await this.secureStorage.delete(OUTBOX_KEY);
+    }
+  }
+
   /**
    * Relay the end user's typing state on `ticketId` to support. Best-effort and
    * high-frequency — the caller (the composer) throttles and fire-and-forgets;
@@ -730,20 +882,17 @@ export class ClarioDeskCore {
    * (carrying csat fields + any resolved→closed advance) is merged so the cache
    * reflects the rating at once.
    */
-  async submitCsat(
-    ticketId: string,
-    score: number,
-    opts?: { comment?: string }
-  ): Promise<void> {
+  async submitCsat(ticketId: string, score: number, opts?: { comment?: string }): Promise<void> {
+    if (!this.runtimeConfig.features.csat) {
+      throw new ClarioDeskError('bad_request', 'csat_disabled');
+    }
     const api = await this.ensureReady();
     const gen = this.generation;
     const updated = await api.submitCsat(ticketId, score, opts);
     if (gen === this.generation) this.mergeTicket(updated);
   }
 
-  async fetchTicket(
-    id: string
-  ): Promise<{ ticket: Ticket; messages: Message[] }> {
+  async fetchTicket(id: string): Promise<{ ticket: Ticket; messages: Message[] }> {
     const api = await this.ensureReady();
     const gen = this.generation;
     const result = await api.getTicket(id);
@@ -757,7 +906,7 @@ export class ClarioDeskCore {
   async sendMessage(
     ticketId: string,
     body: string,
-    opts?: { attachments?: OutgoingAttachment[] }
+    opts?: { attachments?: OutgoingAttachment[] },
   ): Promise<Message> {
     const api = await this.ensureReady();
     const gen = this.generation;
@@ -799,7 +948,10 @@ export class ClarioDeskCore {
       attachmentIds = await this.runPendingUploads(api, clientId);
     } catch (e) {
       if (gen === this.generation) {
-        this.setMessageState(ticketId, optimisticId, { pending: false, failed: true });
+        this.setMessageState(ticketId, optimisticId, {
+          pending: false,
+          failed: true,
+        });
       }
       throw e;
     }
@@ -829,7 +981,7 @@ export class ClarioDeskCore {
     if (clientId == null) {
       throw new ClarioDeskError(
         'bad_request',
-        'retryMessage requires a message this device sent (clientId == null)'
+        'retryMessage requires a message this device sent (clientId == null)',
       );
     }
     const api = await this.ensureReady();
@@ -847,7 +999,10 @@ export class ClarioDeskCore {
       attachmentIds = await this.runPendingUploads(api, clientId);
     } catch (e) {
       if (gen === this.generation) {
-        this.setMessageState(message.ticketId, message.id, { pending: false, failed: true });
+        this.setMessageState(message.ticketId, message.id, {
+          pending: false,
+          failed: true,
+        });
       }
       throw e;
     }
@@ -867,7 +1022,7 @@ export class ClarioDeskCore {
       clientId,
       message.id,
       gen,
-      attachmentIds
+      attachmentIds,
     );
   }
 
@@ -886,10 +1041,13 @@ export class ClarioDeskCore {
     clientId: string,
     optimisticId: string,
     gen: number,
-    attachmentIds: string[] = []
+    attachmentIds: string[] = [],
   ): Promise<Message> {
     try {
-      const real = await api.sendMessage(ticketId, body, { clientId, attachmentIds });
+      const real = await api.sendMessage(ticketId, body, {
+        clientId,
+        attachmentIds,
+      });
       if (gen === this.generation) this.reconcileMessage(real);
       await this.outboxRemove(clientId); // confirmed → drop from the queue
       this.clearUploads(clientId);
@@ -950,7 +1108,7 @@ export class ClarioDeskCore {
       this.primingTickets = this.fetchTickets()
         .then(
           () => {},
-          () => {}
+          () => {},
         )
         .finally(() => {
           this.primingTickets = null;
@@ -959,10 +1117,7 @@ export class ClarioDeskCore {
     return this.tickets.subscribe(listener);
   }
 
-  subscribeMessages(
-    ticketId: string,
-    listener: (messages: Message[]) => void
-  ): () => void {
+  subscribeMessages(ticketId: string, listener: (messages: Message[]) => void): () => void {
     this.requireInitialized('subscribeMessages');
     this.ensureRealtimeOpen();
     const subject = this.messageSubject(ticketId);
@@ -982,7 +1137,7 @@ export class ClarioDeskCore {
             // Surface a failed initial load (error/retry) only when nothing's
             // cached yet; a refetch failure keeps the existing thread visible.
             if (!subject.isPrimed) this.setSync(ticketId, 'error');
-          }
+          },
         )
         .finally(() => {
           this.primingMessages.delete(ticketId);
@@ -1000,14 +1155,14 @@ export class ClarioDeskCore {
   private trackViewing(
     ticketId: string,
     subject: ReplaySubject<Message[]>,
-    listener: (messages: Message[]) => void
+    listener: (messages: Message[]) => void,
   ): () => void {
     const n = (this.ticketViewers.get(ticketId) ?? 0) + 1;
     this.ticketViewers.set(ticketId, n);
     if (n === 1) {
       void this.transport?.joinTicket(ticketId).then(
         () => {},
-        () => {}
+        () => {},
       );
     }
     const unsubscribe = subject.subscribe(listener);
@@ -1018,7 +1173,7 @@ export class ClarioDeskCore {
         this.ticketViewers.delete(ticketId);
         void this.transport?.leaveTicket(ticketId).then(
           () => {},
-          () => {}
+          () => {},
         );
       } else {
         this.ticketViewers.set(ticketId, m);
@@ -1036,9 +1191,7 @@ export class ClarioDeskCore {
    * realtime connection up (so a host that only watches connectivity still
    * connects). Replays the current state to late listeners.
    */
-  subscribeConnection(
-    listener: (state: ClarioDeskConnectionState) => void
-  ): () => void {
+  subscribeConnection(listener: (state: ClarioDeskConnectionState) => void): () => void {
     this.ensureRealtimeOpen();
     if (!this.connection.isPrimed) this.connection.next(this.connState);
     return this.connection.subscribe(listener);
@@ -1051,10 +1204,7 @@ export class ClarioDeskCore {
   }
 
   /** Subscribe to whether support is currently typing in `ticketId`. */
-  subscribeTyping(
-    ticketId: string,
-    listener: (typing: boolean) => void
-  ): () => void {
+  subscribeTyping(ticketId: string, listener: (typing: boolean) => void): () => void {
     this.ensureRealtimeOpen();
     const subject = this.typingSubject(ticketId);
     if (!subject.isPrimed) subject.next(false);
@@ -1065,21 +1215,22 @@ export class ClarioDeskCore {
    * Subscribe to the per-conversation sync lifecycle for `ticketId`. Seeds from
    * what's already known: a primed thread is `live`, else `loading`.
    */
-  subscribeSync(
-    ticketId: string,
-    listener: (state: ConversationSyncState) => void
-  ): () => void {
+  subscribeSync(ticketId: string, listener: (state: ConversationSyncState) => void): () => void {
     this.ensureRealtimeOpen();
     const subject = this.syncSubject(ticketId);
     if (!subject.isPrimed) {
-      subject.next(
-        this.messagesByTicket.get(ticketId)?.isPrimed ? 'live' : 'loading'
-      );
+      subject.next(this.messagesByTicket.get(ticketId)?.isPrimed ? 'live' : 'loading');
     }
     return subject.subscribe(listener);
   }
 
   async reset(): Promise<void> {
+    // Bootstrap can finish while reset waits to revoke the device. Invalidate
+    // deferred realtime and in-flight cache merges before the first await so it
+    // cannot create a fresh transport during teardown.
+    this.sessionActive = false;
+    this.generation++;
+    this.deferredRealtimeStartGeneration = null;
     const runner = this.transportRunner;
     this.stopHeartbeat();
     this.teardownAppState();
@@ -1098,7 +1249,6 @@ export class ClarioDeskCore {
 
     this.bootstrap = null;
     this.bootstrapTerminal = false;
-    this.sessionActive = false;
     this.identifyCalled = false;
     // Detach the prior host's diagnostic hook + clear session observability
     // state so it doesn't leak across a reset (Flutter-parity).
@@ -1107,7 +1257,8 @@ export class ClarioDeskCore {
     this.screenNameProvider = undefined;
     this.recentErrorCodes.length = 0;
     this.available = true;
-    this.generation++;
+    this.runtimeConfig = DEFAULT_SDK_RUNTIME_CONFIG;
+    this.noticeSubject.next(null);
     this.tickets.next([]);
     this.messagesByTicket.forEach((s) => {
       s.next([]);
@@ -1136,7 +1287,7 @@ export class ClarioDeskCore {
     if (this.api == null || !this.sessionActive) {
       throw new ClarioDeskError(
         'not_initialized',
-        `ClarioDesk.init() must be called before ${method}`
+        `ClarioDesk.init() must be called before ${method}`,
       );
     }
     // Re-probe a transient offline-at-init failure so subscribing recovers once
@@ -1152,7 +1303,7 @@ export class ClarioDeskCore {
     if (api == null || !this.sessionActive) {
       throw new ClarioDeskError(
         'not_initialized',
-        'ClarioDesk.init() must be called before any other method'
+        'ClarioDesk.init() must be called before any other method',
       );
     }
     // Re-probe: a prior bootstrap that failed transiently (offline at init)
@@ -1187,33 +1338,48 @@ export class ClarioDeskCore {
       onReconnect: () => this.catchUpAfterReconnect(),
       onRecovered: () => this.onRecovered(),
       onConnectionState: (s) => this.onConnectionState(s),
-      onServerTime: (serverSec) =>
-        api.setClockOffset(serverSec - Math.floor(Date.now() / 1000)),
+      onServerTime: (serverSec) => api.setClockOffset(serverSec - Math.floor(Date.now() / 1000)),
       onUnavailable: () => this.fallBackToSse(),
     };
   }
 
   private ensureRealtimeOpen(): void {
+    if (!this.runtimeConfig.features.realtime) return;
     const api = this.api;
     const deviceKey = this.deviceKey;
     if (api == null || deviceKey == null || this.transport != null) return;
-    // Default to Centrifugo (Flutter parity); it falls back to SSE via
-    // onUnavailable when the server reports realtime isn't enabled (503), or
-    // immediately here if `centrifuge` isn't installed.
-    if (this.experimentalCentrifugo) {
-      const factory =
-        this.centrifugeFactory === undefined
-          ? defaultCentrifugeFactory()
-          : this.centrifugeFactory;
-      if (factory != null) {
-        this.transport = new CentrifugoTransport({
-          api,
-          factory,
-          callbacks: this.realtimeCallbacks(api),
-        });
-        this.transportRunner = this.transport.start();
-        return;
-      }
+    const boot = this.bootstrap;
+    if (boot == null) return;
+    const generation = this.generation;
+    if (this.deferredRealtimeStartGeneration === generation) return;
+    this.deferredRealtimeStartGeneration = generation;
+    void boot.then(
+      () => this.finishDeferredRealtimeStart(api, deviceKey, generation),
+      () => this.clearDeferredRealtimeStart(generation),
+    );
+  }
+
+  private clearDeferredRealtimeStart(generation: number): void {
+    if (this.deferredRealtimeStartGeneration === generation) {
+      this.deferredRealtimeStartGeneration = null;
+    }
+  }
+
+  private finishDeferredRealtimeStart(
+    api: SignedClient,
+    deviceKey: DeviceKey,
+    generation: number,
+  ): void {
+    this.clearDeferredRealtimeStart(generation);
+    if (
+      generation !== this.generation ||
+      !this.sessionActive ||
+      !this.runtimeConfig.features.realtime ||
+      api !== this.api ||
+      deviceKey !== this.deviceKey ||
+      this.transport != null
+    ) {
+      return;
     }
     this.openSse(api, deviceKey);
   }
@@ -1223,6 +1389,7 @@ export class ClarioDeskCore {
     const endpoint = new URL('/v1/sdk/sse', this.baseUrl).toString();
     this.transport = new SseTransport({
       endpoint,
+      grantProvider: () => api.mintRealtimeConnectGrant(),
       deviceIdProvider: async () => {
         try {
           await this.bootstrap;
@@ -1262,10 +1429,7 @@ export class ClarioDeskCore {
       case 'reconnecting':
       case 'disconnected':
         this.stopHeartbeat();
-        this.transitionOpenThreads(
-          new Set(['live', 'recovering', 'catchingUp']),
-          'stale'
-        );
+        this.transitionOpenThreads(new Set(['live', 'recovering', 'catchingUp']), 'stale');
         break;
       case 'connected':
         if (this.foregrounded) this.startHeartbeat();
@@ -1291,13 +1455,13 @@ export class ClarioDeskCore {
     const gen = this.generation;
     void this.fetchTickets().then(
       () => {},
-      () => {}
+      () => {},
     );
     for (const id of [...this.messagesByTicket.keys()]) {
       if (gen !== this.generation) return;
       void this.catchUpThread(id).then(
         () => {},
-        () => {}
+        () => {},
       );
     }
   }
@@ -1385,10 +1549,15 @@ export class ClarioDeskCore {
       }
     }
     if (dropped > 0) {
-      this.emitDiagnostic('error', 'outbox_corrupt', `dropped ${dropped} malformed outbox record(s)`, {
-        dropped,
-        kept: entries.length,
-      });
+      this.emitDiagnostic(
+        'error',
+        'outbox_corrupt',
+        `dropped ${dropped} malformed outbox record(s)`,
+        {
+          dropped,
+          kept: entries.length,
+        },
+      );
     }
     return entries;
   }
@@ -1467,11 +1636,16 @@ export class ClarioDeskCore {
             pending: false,
             failed: true,
           });
-          this.emitDiagnostic('error', 'outbox_message_dropped', 'queued message dropped (terminal)', {
-            clientId: entry.clientId,
-            ticketId: entry.ticketId,
-            code: e.code,
-          });
+          this.emitDiagnostic(
+            'error',
+            'outbox_message_dropped',
+            'queued message dropped (terminal)',
+            {
+              clientId: entry.clientId,
+              ticketId: entry.ticketId,
+              code: e.code,
+            },
+          );
           await this.outboxRemove(entry.clientId);
         }
       }
@@ -1512,10 +1686,7 @@ export class ClarioDeskCore {
 
   /** Run a send's pending uploads, skipping any that already finished (so a
    *  retry only re-uploads the failures). Returns the bound attachment ids. */
-  private async runPendingUploads(
-    api: SignedClient,
-    clientId: string
-  ): Promise<string[]> {
+  private async runPendingUploads(api: SignedClient, clientId: string): Promise<string[]> {
     const descriptors = this.pendingUploads.get(clientId) ?? [];
     const ids: string[] = [];
     for (const d of descriptors) {
@@ -1532,6 +1703,9 @@ export class ClarioDeskCore {
 
   /** Normalize (image→JPEG) → sign → upload one attachment; returns its id. */
   private async uploadOne(api: SignedClient, d: PendingUpload): Promise<string> {
+    if (!this.runtimeConfig.features.attachments) {
+      throw new ClarioDeskError('bad_request', 'attachments_disabled');
+    }
     let { uri, mime, width, height } = {
       uri: d.att.uri,
       mime: d.att.mime,
@@ -1560,7 +1734,7 @@ export class ClarioDeskCore {
     await this.uploader.put(
       signed.uploadUrl,
       { uri, mime, name: d.att.filename ?? 'file', kind: signed.kind },
-      { onProgress: (p) => this.setUploadProgress(d.localId, p) }
+      { onProgress: (p) => this.setUploadProgress(d.localId, p) },
     );
     this.setUploadProgress(d.localId, 1);
     return signed.attachmentId;
@@ -1602,10 +1776,7 @@ export class ClarioDeskCore {
   }
 
   /** Bulk-move every open thread currently in one of `from` to `to`. */
-  private transitionOpenThreads(
-    from: Set<ConversationSyncState>,
-    to: ConversationSyncState
-  ): void {
+  private transitionOpenThreads(from: Set<ConversationSyncState>, to: ConversationSyncState): void {
     for (const subject of this.syncByTicket.values()) {
       const current = subject.current;
       if (current != null && from.has(current)) subject.next(to);
@@ -1653,7 +1824,7 @@ export class ClarioDeskCore {
       (agentsOnline) => {
         if (gen === this.generation) this.setAgentPresence(agentsOnline);
       },
-      () => {}
+      () => {},
     );
   }
 
@@ -1664,7 +1835,7 @@ export class ClarioDeskCore {
     if (api == null) return;
     void api.presenceGoodbye().then(
       () => {},
-      () => {}
+      () => {},
     );
   }
 
@@ -1674,6 +1845,7 @@ export class ClarioDeskCore {
    *  rotations once per session. Best-effort — every failure is swallowed
    *  (push is an enhancement; the SDK works realtime-only without it). */
   private async registerPush(): Promise<void> {
+    if (!this.runtimeConfig.features.pushRegistration) return;
     const provider = this.pushTokenProvider;
     if (provider == null) return;
     if (this.tokenRefreshUnsub == null) {
@@ -1684,9 +1856,14 @@ export class ClarioDeskCore {
       } catch (e) {
         // A throwing host provider seam must never reject the fire-and-forget
         // registerPush() caller as an unhandled rejection (never-crash, #6).
-        this.emitDiagnostic('warning', 'push_register_failed', 'push token-refresh subscribe failed', {
-          error: String(e),
-        });
+        this.emitDiagnostic(
+          'warning',
+          'push_register_failed',
+          'push token-refresh subscribe failed',
+          {
+            error: String(e),
+          },
+        );
       }
     }
     try {
@@ -1701,10 +1878,11 @@ export class ClarioDeskCore {
 
   /** Register a push token directly. Deduped against the last value; best-effort. */
   async registerPushToken(token: string): Promise<void> {
+    if (!this.runtimeConfig.features.pushRegistration) return;
     if (token === '' || token === this.registeredToken) return;
     try {
       const api = await this.ensureReady();
-      await api.registerPushToken(token, { sdkVersion: CLARIO_SDK_VERSION });
+      await api.registerPushToken(token, { sdkVersion: SDK_VERSION });
       this.registeredToken = token;
     } catch {
       // Swallowed — retries on the next refresh/resume.
@@ -1717,12 +1895,26 @@ export class ClarioDeskCore {
   }
 
   parsePushPayload(data: Record<string, unknown>): ClarioPushPayload | null {
-    return tryParsePushPayload(data);
+    return this.currentPushPayload(data);
   }
 
   openTicketFromPush(data: Record<string, unknown>): ClarioPushPayload | null {
+    const payload = this.currentPushPayload(data);
+    if (payload != null) this.catchUpAfterReconnect();
+    return payload;
+  }
+
+  private currentPushPayload(data: Record<string, unknown>): ClarioPushPayload | null {
     const payload = tryParsePushPayload(data);
-    if (payload != null) this.pushOpened.emit(payload.ticketId);
+    const api = this.api;
+    if (
+      payload == null ||
+      api == null ||
+      payload.deviceId !== api.deviceId ||
+      payload.identityEpoch !== api.identityEpoch
+    ) {
+      return null;
+    }
     return payload;
   }
 
@@ -1763,19 +1955,15 @@ export class ClarioDeskCore {
           currentState?: string | null;
           addEventListener?: (
             type: 'change',
-            handler: (state: string) => void
+            handler: (state: string) => void,
           ) => { remove: () => void } | void;
         };
       };
       const appState = rn.AppState;
       if (appState?.addEventListener == null) return;
-      this.foregrounded =
-        appState.currentState == null || appState.currentState === 'active';
-      const sub = appState.addEventListener('change', (state) =>
-        this.onAppStateChange(state)
-      );
-      this.appStateSub =
-        sub && typeof sub.remove === 'function' ? sub : null;
+      this.foregrounded = appState.currentState == null || appState.currentState === 'active';
+      const sub = appState.addEventListener('change', (state) => this.onAppStateChange(state));
+      this.appStateSub = sub && typeof sub.remove === 'function' ? sub : null;
     } catch {
       // No react-native (Node tests) — assume foreground; the heartbeat then
       // gates on realtime-open only.
@@ -1818,7 +2006,7 @@ export class ClarioDeskCore {
           },
           () => {
             // Still failing — the next connectivity event retries.
-          }
+          },
         );
       });
     } catch {
@@ -1875,7 +2063,7 @@ export class ClarioDeskCore {
         this.transport?.wake();
         void this.flushOutbox();
       },
-      () => {}
+      () => {},
     );
   }
 
@@ -1912,6 +2100,18 @@ export class ClarioDeskCore {
     } catch {
       return;
     }
+    if (json.type === 'support_state_changed') {
+      const api = this.api;
+      if (
+        api == null ||
+        json.deviceId !== api.deviceId ||
+        json.identityEpoch !== api.identityEpoch
+      ) {
+        return;
+      }
+      this.catchUpAfterReconnect();
+      return;
+    }
     const kind = json.kind as string | undefined;
     if (kind == null) return;
     // Wire shape mirrors the server's publish to
@@ -1941,8 +2141,7 @@ export class ClarioDeskCore {
       case 'agent.typing': {
         const ticketId = json.ticketId as string | undefined;
         const typing = json.typing as boolean | undefined;
-        if (ticketId != null && typing != null)
-          this.applyAgentTyping(ticketId, typing);
+        if (ticketId != null && typing != null) this.applyAgentTyping(ticketId, typing);
         break;
       }
       case 'agent_presence.changed': {
@@ -1987,7 +2186,7 @@ export class ClarioDeskCore {
         setTimeout(() => {
           this.typingByTicket.get(ticketId)?.next(false);
           this.typingTimers.delete(ticketId);
-        }, AGENT_TYPING_TTL_MS)
+        }, AGENT_TYPING_TTL_MS),
       );
     }
   }
@@ -2047,9 +2246,7 @@ export class ClarioDeskCore {
     const current = subject.current ?? [];
     if (current.some((x) => x.id === m.id)) return;
     if (m.clientId != null) {
-      const idx = current.findIndex(
-        (x) => x.clientId != null && x.clientId === m.clientId
-      );
+      const idx = current.findIndex((x) => x.clientId != null && x.clientId === m.clientId);
       if (idx >= 0) {
         const next = [...current];
         next[idx] = carryLocalPreviews(current[idx]!, m);
@@ -2067,9 +2264,7 @@ export class ClarioDeskCore {
     const idx =
       real.clientId == null
         ? -1
-        : current.findIndex(
-            (x) => x.clientId != null && x.clientId === real.clientId
-          );
+        : current.findIndex((x) => x.clientId != null && x.clientId === real.clientId);
     if (idx >= 0) {
       const next = [...current];
       next[idx] = carryLocalPreviews(current[idx]!, real);
@@ -2084,7 +2279,7 @@ export class ClarioDeskCore {
   private setMessageState(
     ticketId: string,
     id: string,
-    flags: { pending: boolean; failed: boolean }
+    flags: { pending: boolean; failed: boolean },
   ): void {
     const subject = this.messagesByTicket.get(ticketId);
     if (!subject) return;
@@ -2092,7 +2287,11 @@ export class ClarioDeskCore {
     const idx = current.findIndex((x) => x.id === id);
     if (idx < 0) return;
     const next = [...current];
-    next[idx] = { ...current[idx]!, pending: flags.pending, failed: flags.failed };
+    next[idx] = {
+      ...current[idx]!,
+      pending: flags.pending,
+      failed: flags.failed,
+    };
     subject.next(next);
   }
 }

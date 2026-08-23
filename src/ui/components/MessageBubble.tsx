@@ -161,7 +161,7 @@ export function MessageBubble({
 
   // Media (image|video) vs files.
   const media = attachments.filter((a) => a.kind === 'image' || a.kind === 'video');
-  const files = attachments.filter((a) => a.kind === 'file');
+  const files = attachments.filter((a) => a.kind === 'file' || a.kind === 'unknown');
   const singleMedia = media.length === 1;
   const tapsEnabled = !canRetry;
 

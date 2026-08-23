@@ -22,10 +22,9 @@ jest.mock(
   'expo-file-system',
   () => ({
     cacheDirectory: 'file:///cache/',
-    writeAsStringAsync: (uri: string, contents: string) =>
-      mockWriteAsStringAsync(uri, contents),
+    writeAsStringAsync: (uri: string, contents: string) => mockWriteAsStringAsync(uri, contents),
   }),
-  { virtual: true }
+  { virtual: true },
 );
 
 const ISO = '2026-06-03T10:00:00.000Z';
@@ -66,6 +65,7 @@ function makeFetch() {
     if (path === '/v1/sdk/devices/challenge')
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/devices/revoke') return new Response(null, { status: 204, headers });
     if (path === '/v1/sdk/attachments/sign') {
       const mime = ((body as SignBody)?.mime as string) ?? '';
       return json({
@@ -96,7 +96,7 @@ function makeFetch() {
             })),
           },
         },
-        201
+        201,
       );
     }
     return new Response('not found', { status: 404 });
@@ -105,7 +105,12 @@ function makeFetch() {
 }
 
 const normalizer: ImageNormalizer = {
-  toJpeg: async (uri) => ({ uri: `${uri}.jpg`, width: 100, height: 80, sizeBytes: 1234 }),
+  toJpeg: async (uri) => ({
+    uri: `${uri}.jpg`,
+    width: 100,
+    height: 80,
+    sizeBytes: 1234,
+  }),
 };
 
 function xhrFactory(): MinimalXhr {
@@ -143,7 +148,7 @@ async function boot(
     screenName?: string | null;
     logs?: (() => Promise<string | null>) | undefined;
     uploader?: Uploader;
-  } = {}
+  } = {},
 ): Promise<void> {
   const storage = new InMemorySecureStorage();
   await core.init({
@@ -177,7 +182,11 @@ describe('submitBugReport', () => {
 
     const res = await ClarioDesk.submitBugReport({
       description: 'App crashes on checkout\nmore detail on the next line',
-      screenshot: { uri: 'file:///shot.jpg', mime: 'image/jpeg', kind: 'image' },
+      screenshot: {
+        uri: 'file:///shot.jpg',
+        mime: 'image/jpeg',
+        kind: 'image',
+      },
     });
     expect(res.ticket.id).toBe('t-bug');
 
@@ -266,7 +275,11 @@ describe('submitBugReport', () => {
 
     const res = await ClarioDesk.submitBugReport({
       description: 'Crash on save',
-      screenshot: { uri: 'file:///shot.jpg', mime: 'image/jpeg', kind: 'image' },
+      screenshot: {
+        uri: 'file:///shot.jpg',
+        mime: 'image/jpeg',
+        kind: 'image',
+      },
     });
     expect(res.ticket.id).toBe('t-bug');
 
@@ -290,8 +303,12 @@ describe('submitBugReport', () => {
     await expect(
       ClarioDesk.submitBugReport({
         description: 'Crash',
-        screenshot: { uri: 'file:///shot.jpg', mime: 'image/jpeg', kind: 'image' },
-      })
+        screenshot: {
+          uri: 'file:///shot.jpg',
+          mime: 'image/jpeg',
+          kind: 'image',
+        },
+      }),
     ).rejects.toThrow();
   });
 

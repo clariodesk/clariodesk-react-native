@@ -13,14 +13,19 @@ import { InMemorySecureStorage, type SecureStorage } from '../storage/secure-sto
 
 function bootstrapFetch(): typeof fetch {
   return (async (input: string | URL | Request) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const path = new URL(url).pathname;
     const headers = { 'X-Server-Time': String(Math.floor(Date.now() / 1000)) };
     const json = (b: unknown, status = 200) =>
-      new Response(JSON.stringify(b), { status, headers: { ...headers, 'Content-Type': 'application/json' } });
+      new Response(JSON.stringify(b), {
+        status,
+        headers: { ...headers, 'Content-Type': 'application/json' },
+      });
     if (path === '/v1/sdk/devices/challenge')
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/devices/revoke') return new Response(null, { status: 204, headers });
     return new Response('not found', { status: 404 });
   }) as typeof fetch;
 }

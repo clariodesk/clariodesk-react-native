@@ -39,6 +39,7 @@ function makeFlakyFetch() {
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     }
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/devices/revoke') return new Response(null, { status: 204, headers });
     if (path === '/v1/sdk/tickets' && method === 'GET')
       return json({ tickets: [], agentsOnline: false });
     return new Response('not found', { status: 404 });
@@ -68,14 +69,16 @@ describe('offline-at-init: bootstrap re-probe (B4)', () => {
         deviceKey: new SoftwareDeviceKey(storage),
         fetchImpl,
         experimentalCentrifugo: false,
-      })
+      }),
     ).rejects.toBeInstanceOf(ClarioDeskError);
     await tick();
 
     // The SDK must NOT be permanently inert: a session is active, and a retried
     // call re-probes bootstrap rather than throwing `not_initialized`. While
     // still offline it fails transiently again (network) — NOT not_initialized.
-    await expect(core.fetchTickets()).rejects.toMatchObject({ code: 'network' });
+    await expect(core.fetchTickets()).rejects.toMatchObject({
+      code: 'network',
+    });
 
     // Network returns. A plain host retry (no re-init) re-probes bootstrap,
     // registers the device, and succeeds.

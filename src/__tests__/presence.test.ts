@@ -48,6 +48,7 @@ function makeFetch(opts: { agentsOnline?: boolean } = {}) {
     if (path === '/v1/sdk/devices/challenge')
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/realtime/connect-grant') return json({ grant: 'grant_test' });
     if (path === '/v1/sdk/tickets' && method === 'GET')
       return json({ tickets: [ticketJson()], agentsOnline });
     if (path === '/v1/sdk/presence/heartbeat') return json({ ok: true, agentsOnline });
@@ -146,9 +147,9 @@ describe('presence + read/typing', () => {
     await boot(fetchImpl);
 
     await core.markRead('t1');
-    expect(
-      calls.some((c) => c.path === '/v1/sdk/tickets/t1/read' && c.method === 'POST')
-    ).toBe(true);
+    expect(calls.some((c) => c.path === '/v1/sdk/tickets/t1/read' && c.method === 'POST')).toBe(
+      true,
+    );
 
     // A failing read must resolve, never throw.
     await expect(core.markRead('boom')).resolves.toBeUndefined();

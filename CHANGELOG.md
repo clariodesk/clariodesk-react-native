@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.0
+
+Adds verified customer identity: with a host-signed or OIDC identity token,
+one person's support history follows them across devices, survives logout and
+login, and survives a reinstall onto a new device key. Without a token the SDK
+behaves exactly as before — `identify()` with only an `externalId` remains an
+unverified label, and existing integrations need no changes.
+
+- `IdentityTokenProvider` host seam; `identify()` accepts an identity mode and
+  collects a proof bound to this device's key.
+- `clearIdentity()` for sign-out, ordered against `identify()` so a slow
+  in-flight call can never resurrect the previous account.
+- Request signature v2 carrying an identity epoch, so a request signed before
+  an account switch cannot read or write after it.
+- RFC 7638 device-key thumbprints.
+- Forced token refresh after a proof collision.
+- Push payloads no longer carry message content; the SDK fetches after
+  authorizing as the current identity.
+- Acknowledged device reset, and realtime reconnects over one-time grants.
+- After a verified-identity failure the SDK suspends the support UI rather
+  than falling back to an unverified label.
+- Reports its name and version to the server, and honours remote per-feature
+  switches, a minimum-version floor, and an update notice. Config parsing
+  fails open; security behaviour fails closed.
+- `app_suspended` is now the single terminal code for an unavailable app.
+
 ## 0.1.1
 
 - Added `repository` and `bugs` links (source mirror:

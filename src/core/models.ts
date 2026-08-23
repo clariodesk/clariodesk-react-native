@@ -11,15 +11,15 @@
  * fields without breaking an older SDK.
  */
 
-export type TicketType = 'ticket' | 'bug';
-export type TicketStatus = 'open' | 'pending' | 'resolved' | 'closed';
-export type MessageAuthor = 'end_user' | 'agent' | 'system' | 'ai';
+export type TicketType = 'ticket' | 'bug' | 'unknown';
+export type TicketStatus = 'open' | 'pending' | 'resolved' | 'closed' | 'unknown';
+export type MessageAuthor = 'end_user' | 'agent' | 'system' | 'ai' | 'unknown';
 
 /**
  * Server-derived discriminator the bubble and viewer switch on. The wire also
  * carries legacy `screenshot`/`log` values which collapse to `file`.
  */
-export type AttachmentKind = 'image' | 'video' | 'file';
+export type AttachmentKind = 'image' | 'video' | 'file' | 'unknown';
 
 /**
  * App-wide realtime connection health (mirrors Flutter `ClarioDeskConnectionState`).
@@ -138,10 +138,7 @@ export interface OutgoingAttachment {
  * payload replaces the message. Images expose `localPath` for an instant
  * preview; video shows an `uploading` placeholder.
  */
-export function outgoingAttachmentStub(
-  localId: string,
-  att: OutgoingAttachment
-): Attachment {
+export function outgoingAttachmentStub(localId: string, att: OutgoingAttachment): Attachment {
   return {
     id: localId,
     kind: att.kind,
@@ -274,34 +271,26 @@ export function readStateOf(m: Message, t: Ticket): MessageReadState {
 // — Wire parsing ————————————————————————————————————————————————————————
 
 const TICKET_TYPES: ReadonlySet<string> = new Set(['ticket', 'bug']);
-const TICKET_STATUSES: ReadonlySet<string> = new Set([
-  'open',
-  'pending',
-  'resolved',
-  'closed',
-]);
-const MESSAGE_AUTHORS: ReadonlySet<string> = new Set([
-  'end_user',
-  'agent',
-  'system',
-  'ai',
-]);
+const TICKET_STATUSES: ReadonlySet<string> = new Set(['open', 'pending', 'resolved', 'closed']);
+const MESSAGE_AUTHORS: ReadonlySet<string> = new Set(['end_user', 'agent', 'system', 'ai']);
 
 function ticketType(s: unknown): TicketType {
-  return TICKET_TYPES.has(s as string) ? (s as TicketType) : 'ticket';
+  return TICKET_TYPES.has(s as string) ? (s as TicketType) : 'unknown';
 }
 
 function ticketStatus(s: unknown): TicketStatus {
-  return TICKET_STATUSES.has(s as string) ? (s as TicketStatus) : 'open';
+  return TICKET_STATUSES.has(s as string) ? (s as TicketStatus) : 'unknown';
 }
 
 function messageAuthor(s: unknown): MessageAuthor {
-  return MESSAGE_AUTHORS.has(s as string) ? (s as MessageAuthor) : 'end_user';
+  return MESSAGE_AUTHORS.has(s as string) ? (s as MessageAuthor) : 'unknown';
 }
 
 function attachmentKind(s: unknown): AttachmentKind {
-  // file + legacy screenshot/log all collapse to 'file'.
-  return s === 'image' ? 'image' : s === 'video' ? 'video' : 'file';
+  if (s === 'image' || s === 'video' || s === 'file') return s;
+  // Known legacy wire values retain their established generic-file behavior.
+  if (s === 'screenshot' || s === 'log') return 'file';
+  return 'unknown';
 }
 
 /** Tolerant int: accepts number or numeric string, else null. */

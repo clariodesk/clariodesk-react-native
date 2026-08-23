@@ -77,6 +77,8 @@ function makeFetch() {
     if (path === '/v1/sdk/devices/challenge')
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/realtime/connect-grant') return json({ grant: 'grant_test' });
+    if (path === '/v1/sdk/devices/revoke') return new Response(null, { status: 204, headers });
     if (path === '/v1/sdk/tickets' && method === 'GET')
       return json({ tickets: [ticketJson()], agentsOnline: false });
     const getMatch = path.match(/^\/v1\/sdk\/tickets\/([^/]+)$/);
@@ -167,7 +169,7 @@ describe('SSE event dispatch parity (C2/C3/C4)', () => {
       JSON.stringify({
         kind: 'ticket.read',
         ticket: ticketJson('t1', { lastReadAt: ISO, hasUnreadReply: false }),
-      })
+      }),
     );
     await waitFor(() => tickets.some((t) => t.id === 't1' && t.lastReadAt != null));
     expect(tickets.find((t) => t.id === 't1')?.lastReadAt).not.toBeNull();

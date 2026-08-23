@@ -37,10 +37,7 @@ function makeFetch() {
     author: { name: 'Sam', avatarUrl: null },
   });
 
-  const fetchImpl = (async (
-    input: string | URL | Request,
-    init?: RequestInit
-  ) => {
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url =
       typeof input === 'string'
         ? input
@@ -61,8 +58,8 @@ function makeFetch() {
     // Device bootstrap.
     if (path === '/v1/sdk/devices/challenge')
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
-    if (path === '/v1/sdk/devices')
-      return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
+    if (path === '/v1/sdk/devices/revoke') return new Response(null, { status: 204, headers });
 
     // Feedback board.
     if (path === '/v1/sdk/feedback/board')
@@ -80,7 +77,10 @@ function makeFetch() {
         categories: [{ slug: 'ui', label: 'UI', colorHex: null }],
       });
     if (path === '/v1/sdk/feedback/posts' && method === 'GET')
-      return json({ posts: [fbPost('p1'), fbPost('p2', true)], hasMore: false });
+      return json({
+        posts: [fbPost('p1'), fbPost('p2', true)],
+        hasMore: false,
+      });
     if (path === '/v1/sdk/feedback/posts' && method === 'POST')
       return json({ post: { id: 'p-new', held: false }, held: false }, 201);
     if (path === '/v1/sdk/feedback/changelog')
@@ -96,10 +96,11 @@ function makeFetch() {
       });
     const voteMatch = path.match(/^\/v1\/sdk\/feedback\/posts\/([^/]+)\/vote$/);
     if (voteMatch)
-      return json({ voteCount: method === 'POST' ? 4 : 3, hasVoted: method === 'POST' });
-    const commentMatch = path.match(
-      /^\/v1\/sdk\/feedback\/posts\/([^/]+)\/comments$/
-    );
+      return json({
+        voteCount: method === 'POST' ? 4 : 3,
+        hasVoted: method === 'POST',
+      });
+    const commentMatch = path.match(/^\/v1\/sdk\/feedback\/posts\/([^/]+)\/comments$/);
     if (commentMatch && method === 'POST')
       return json(
         {
@@ -109,7 +110,7 @@ function makeFetch() {
             createdAt: '2026-07-12T03:00:00.000Z',
           },
         },
-        201
+        201,
       );
     const detailMatch = path.match(/^\/v1\/sdk\/feedback\/posts\/([^/]+)$/);
     if (detailMatch && method === 'GET')

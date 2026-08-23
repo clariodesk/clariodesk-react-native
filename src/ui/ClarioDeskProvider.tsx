@@ -9,16 +9,21 @@
  * re-apply it (single inset owner, parity with the Flutter host shell).
  */
 import * as React from 'react';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Dimensions,
   Modal,
   Pressable,
+  Text,
   View,
   useColorScheme,
 } from 'react-native';
 
-import { ClarioDesk, type MediaPicker } from '../index';
+import {
+  ClarioDesk,
+  type MediaPicker,
+  type SdkNotice,
+} from '../index';
 import { UiContext, type ClarioDeskUiContext } from './context';
 import { IconsContext, type ClarioDeskIcons } from './icons-context';
 import { useNavController, type Route } from './nav';
@@ -96,6 +101,20 @@ export function ClarioDeskProvider({
 }: ClarioDeskProviderProps): React.ReactElement {
   const osScheme = useColorScheme();
   const { state, dispatch } = useNavController();
+  const [notice, setNotice] = useState<SdkNotice | null>(
+    ClarioDesk.currentNotice,
+  );
+  const [, setCompatibilityRevision] = useState(0);
+  useEffect(
+    () =>
+      ClarioDesk.subscribeNotice((nextNotice) => {
+        setNotice(nextNotice);
+        // Feature flags can change while the notice remains null. Force the
+        // pre-built UI to re-read attachment/CSAT gates in that case.
+        setCompatibilityRevision((revision) => revision + 1);
+      }),
+    [],
+  );
 
   // Shake-to-report (opt-in). Suppressed while our own modal is presented so a
   // shake inside the bug screen doesn't re-open it.
@@ -158,13 +177,15 @@ export function ClarioDeskProvider({
                     overflow: 'hidden',
                   }}
                 >
-                  {renderScreen(top)}
+                  <NoticeBanner notice={notice} theme={resolvedTheme} />
+                  <View style={{ flex: 1 }}>{renderScreen(top)}</View>
                 </View>
               </View>
             ) : (
               // Phone: a full-screen support surface. Top inset owned here.
               <View style={{ flex: 1, backgroundColor: resolvedTheme.background, paddingTop: TOP_INSET }}>
-                {renderScreen(top)}
+                <NoticeBanner notice={notice} theme={resolvedTheme} />
+                <View style={{ flex: 1 }}>{renderScreen(top)}</View>
               </View>
             )
           ) : (
@@ -174,6 +195,39 @@ export function ClarioDeskProvider({
       </UiContext.Provider>
       </IconsContext.Provider>
     </PickerContext.Provider>
+  );
+}
+
+function NoticeBanner({
+  notice,
+  theme,
+}: {
+  notice: SdkNotice | null;
+  theme: ReturnType<typeof resolveTheme>;
+}): React.ReactElement | null {
+  if (notice == null) return null;
+  return (
+    <View
+      accessibilityRole="alert"
+      style={{
+        borderBottomWidth: theme.borderWidth,
+        borderBottomColor: theme.componentBorder,
+        backgroundColor: theme.componentBackground,
+        paddingHorizontal: 14,
+        paddingVertical: 9,
+      }}
+    >
+      <Text
+        style={{
+          color: theme.primaryText,
+          fontSize: 12,
+          lineHeight: 17,
+          fontFamily: theme.fontFamily,
+        }}
+      >
+        {notice.message}
+      </Text>
+    </View>
   );
 }
 

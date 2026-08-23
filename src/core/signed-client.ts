@@ -1,5 +1,7 @@
 import { base64Encode, utf8Encode } from './bytes';
-import { challengeCanonical, requestCanonical, sha256Hex } from './canonical';
+import { challengeCanonical, p256JwkThumbprint, requestCanonicalV2, sha256Hex } from './canonical';
+import { SDK_VERSION } from './client-context';
+import type { IdentityMode } from './identity';
 import { ClarioDeskError } from './errors';
 import {
   type Attachment,
@@ -11,6 +13,10 @@ import {
   messageFromJson,
   ticketFromJson,
 } from './models';
+import {
+  sdkRuntimeConfigFromJson,
+  type SdkRuntimeConfig,
+} from './sdk-config';
 import {
   type ChangelogEntry,
   type FeedbackBoard,
@@ -25,16 +31,16 @@ import {
   feedbackPostDetailFromJson,
   feedbackPostFromJson,
 } from './feedback-models';
-import {
-  type NotificationPreferences,
-  notificationPreferencesFromJson,
-} from './push';
+import { type NotificationPreferences, notificationPreferencesFromJson } from './push';
 import { randomNonceBase64 } from './rng';
 import type { DeviceKey, DevicePlatform, KeyAttestation } from '../device-key';
 import type { SecureStorage } from '../storage/secure-storage';
 
 /** Persisted handle for the `devices` table row. Single key in SecureStorage. */
 const STORED_DEVICE_ID_KEY = 'clariodesk:device_id';
+const IDENTITY_EPOCH_KEY = 'clariodesk:identity:v1:epoch';
+const IDENTITY_TRANSITION_SEQ_KEY = 'clariodesk:identity:v1:transition_seq';
+const MAX_SAFE_SEQUENCE = Number.MAX_SAFE_INTEGER;
 
 export type BootstrapOutcome = 'reused' | 'registered';
 
@@ -70,6 +76,9 @@ export class SignedClient {
   private clockOffsetSeconds = 0;
   private deviceIdValue: string | null = null;
   private attestationValue: KeyAttestation | null = null;
+  private identityEpochValue = 0;
+  private identityTransitionSeq = 0;
+  private identityTransitionTail: Promise<void> = Promise.resolve();
 
   constructor(opts: SignedClientOptions) {
     this.baseUrl = opts.baseUrl;
@@ -94,6 +103,10 @@ export class SignedClient {
     return this.attestationValue;
   }
 
+  get identityEpoch(): number {
+    return this.identityEpochValue;
+  }
+
   /** Current `localTime + offset` in unix seconds. Drives the signing window. */
   currentServerTimestamp(): number {
     return Math.floor(Date.now() / 1000) + this.clockOffsetSeconds;
@@ -109,6 +122,12 @@ export class SignedClient {
     const stored = await this.storage.read(STORED_DEVICE_ID_KEY);
     if (stored != null && (await this.deviceKey.exists())) {
       this.deviceIdValue = stored;
+      this.identityEpochValue = SignedClient.storedSafeInt(
+        await this.storage.read(IDENTITY_EPOCH_KEY),
+      );
+      this.identityTransitionSeq = SignedClient.storedSafeInt(
+        await this.storage.read(IDENTITY_TRANSITION_SEQ_KEY),
+      );
       return 'reused';
     }
     // No stored deviceId, or the key is gone (reinstall / factory reset). Drop
@@ -117,7 +136,15 @@ export class SignedClient {
     await this.deviceKey.delete();
     this.deviceIdValue = await this.registerNewDevice();
     await this.storage.write(STORED_DEVICE_ID_KEY, this.deviceIdValue);
+    this.identityEpochValue = 0;
+    this.identityTransitionSeq = 0;
+    await this.persistIdentityState();
     return 'registered';
+  }
+
+  async sdkRuntimeConfig(): Promise<SdkRuntimeConfig> {
+    const response = await this.signedRequest('GET', '/v1/sdk/config');
+    return sdkRuntimeConfigFromJson(response.json as Record<string, unknown>);
   }
 
   private async registerNewDevice(): Promise<string> {
@@ -133,7 +160,10 @@ export class SignedClient {
     const pubKey = await this.deviceKey.publicKeySpkiDer();
     const attestation = await this.deviceKey.attestation();
     const signature = await this.deviceKey.sign(
-      challengeCanonical({ challengeBase64: challenge, devicePublicKeyDer: pubKey })
+      challengeCanonical({
+        challengeBase64: challenge,
+        devicePublicKeyDer: pubKey,
+      }),
     );
 
     const registerRes = await this.sendApiKey('POST', '/v1/sdk/devices', {
@@ -152,14 +182,79 @@ export class SignedClient {
 
   async identify(args: {
     externalId?: string;
+    name?: string;
     email?: string;
     traits?: Record<string, unknown>;
+    identityToken?: string;
+    identityMode?: IdentityMode;
+    forceRefreshIdentityToken?: () => Promise<string | null>;
+    openJoin?: boolean;
   }): Promise<void> {
     const body: Record<string, unknown> = {};
     if (args.externalId !== undefined) body.externalId = args.externalId;
+    if (args.name !== undefined) body.name = args.name;
     if (args.email !== undefined) body.email = args.email;
     if (args.traits !== undefined) body.traits = args.traits;
-    await this.signedRequest('POST', '/v1/sdk/identify', body);
+    // Open-mode join: the runtime config announced `openIdentity`, so a
+    // tokenless identify with an externalId is a transition (sequence
+    // reserved, epoch adopted), not a label write.
+    const openTransition =
+      args.identityToken == null &&
+      args.openJoin === true &&
+      typeof args.externalId === 'string' &&
+      args.externalId.length > 0;
+    if (args.identityToken == null && !openTransition) {
+      await this.signedRequest('POST', '/v1/sdk/identify', body);
+      return;
+    }
+    await this.serializeIdentityTransition(async () => {
+      const seq = await this.reserveIdentityTransitionSequence();
+      if (args.identityToken != null) {
+        body.identityToken = args.identityToken;
+        // identityMode qualifies a token; on a tokenless open join it must
+        // be dropped (the server rejects mode-without-token as invalid).
+        if (args.identityMode != null) body.identityMode = args.identityMode;
+      }
+      body.identityTransitionSeq = seq;
+      try {
+        await this.signedRequest('POST', '/v1/sdk/identify', body, true);
+      } catch (error) {
+        if (
+          !(error instanceof ClarioDeskError) ||
+          error.message !== 'identity_proof_already_bound' ||
+          args.identityMode !== 'oidc' ||
+          args.forceRefreshIdentityToken == null
+        ) {
+          throw error;
+        }
+        const refreshed = await args.forceRefreshIdentityToken();
+        if (refreshed == null) throw error;
+        // Proof binding failed before commit, so retry the same persisted
+        // intent/sequence once with a fresh provider token and request nonce.
+        await this.signedRequest(
+          'POST',
+          '/v1/sdk/identify',
+          { ...body, identityToken: refreshed },
+          true,
+        );
+      }
+    });
+  }
+
+  async clearIdentity(): Promise<void> {
+    await this.serializeIdentityTransition(async () => {
+      const seq = await this.reserveIdentityTransitionSequence();
+      await this.signedRequest(
+        'POST',
+        '/v1/sdk/identity/clear',
+        { identityTransitionSeq: seq },
+        true,
+      );
+    });
+  }
+
+  async deviceThumbprint(): Promise<string> {
+    return p256JwkThumbprint(await this.deviceKey.publicKeySpkiDer());
   }
 
   async listTickets(): Promise<{ tickets: Ticket[]; agentsOnline: boolean }> {
@@ -177,7 +272,7 @@ export class SignedClient {
 
   async getTicket(
     id: string,
-    opts?: { sinceSeq?: number | null }
+    opts?: { sinceSeq?: number | null },
   ): Promise<{ ticket: Ticket; messages: Message[] }> {
     // With sinceSeq, ask only for rows newer than the last cached seq (R1's
     // `?since_seq=` cursor) — an O(gap) reconnect catch-up vs the full thread.
@@ -226,21 +321,15 @@ export class SignedClient {
   async sendMessage(
     ticketId: string,
     body: string,
-    opts?: { clientId?: string; attachmentIds?: string[] }
+    opts?: { clientId?: string; attachmentIds?: string[] },
   ): Promise<Message> {
     const payload: Record<string, unknown> = { body };
     if (opts?.clientId !== undefined) payload.clientId = opts.clientId;
     if (opts?.attachmentIds != null && opts.attachmentIds.length > 0) {
       payload.attachmentIds = opts.attachmentIds;
     }
-    const res = await this.signedRequest(
-      'POST',
-      `/v1/sdk/tickets/${ticketId}/messages`,
-      payload
-    );
-    return messageFromJson(
-      (res.json as { message: Record<string, unknown> }).message
-    );
+    const res = await this.signedRequest('POST', `/v1/sdk/tickets/${ticketId}/messages`, payload);
+    return messageFromJson((res.json as { message: Record<string, unknown> }).message);
   }
 
   /** Advance the server's end-user read pointer for `ticketId` (read receipts). */
@@ -260,18 +349,10 @@ export class SignedClient {
    * comment. Returns the updated ticket so the impl can merge the cached rating
    * (and any resolved→closed advance) without a second round-trip.
    */
-  async submitCsat(
-    ticketId: string,
-    score: number,
-    opts?: { comment?: string }
-  ): Promise<Ticket> {
+  async submitCsat(ticketId: string, score: number, opts?: { comment?: string }): Promise<Ticket> {
     const payload: Record<string, unknown> = { score };
     if (opts?.comment != null) payload.comment = opts.comment;
-    const res = await this.signedRequest(
-      'POST',
-      `/v1/sdk/tickets/${ticketId}/csat`,
-      payload
-    );
+    const res = await this.signedRequest('POST', `/v1/sdk/tickets/${ticketId}/csat`, payload);
     return ticketFromJson((res.json as { ticket: Record<string, unknown> }).ticket);
   }
 
@@ -294,10 +375,7 @@ export class SignedClient {
   // — Push ——————————————————————————————————
 
   /** Register (or refresh) this device's push token. Idempotent server-side. */
-  async registerPushToken(
-    token: string,
-    opts?: { sdkVersion?: string }
-  ): Promise<void> {
+  async registerPushToken(token: string, opts?: { sdkVersion?: string }): Promise<void> {
     const payload: Record<string, unknown> = { token };
     if (opts?.sdkVersion != null) payload.sdkVersion = opts.sdkVersion;
     await this.signedRequest('POST', '/v1/sdk/devices/push-token', payload);
@@ -306,7 +384,7 @@ export class SignedClient {
   async getNotificationPreferences(): Promise<NotificationPreferences> {
     const res = await this.signedRequest('GET', '/v1/sdk/push/preferences');
     return notificationPreferencesFromJson(
-      (res.json as { preferences: Record<string, unknown> }).preferences
+      (res.json as { preferences: Record<string, unknown> }).preferences,
     );
   }
 
@@ -331,7 +409,7 @@ export class SignedClient {
     if (p.timezone !== undefined) payload.timezone = p.timezone;
     const res = await this.signedRequest('PUT', '/v1/sdk/push/preferences', payload);
     return notificationPreferencesFromJson(
-      (res.json as { preferences: Record<string, unknown> }).preferences
+      (res.json as { preferences: Record<string, unknown> }).preferences,
     );
   }
 
@@ -342,14 +420,16 @@ export class SignedClient {
     return feedbackBoardFromJson(res.json as Record<string, unknown>);
   }
 
-  async feedbackPosts(q: {
-    sort?: string;
-    status?: string;
-    category?: string;
-    search?: string;
-    limit?: number;
-    offset?: number;
-  } = {}): Promise<{ posts: FeedbackPost[]; hasMore: boolean }> {
+  async feedbackPosts(
+    q: {
+      sort?: string;
+      status?: string;
+      category?: string;
+      search?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<{ posts: FeedbackPost[]; hasMore: boolean }> {
     const params = new URLSearchParams({
       sort: q.sort ?? 'top',
       limit: String(q.limit ?? 20),
@@ -358,10 +438,7 @@ export class SignedClient {
     if (q.status) params.set('status', q.status);
     if (q.category) params.set('category', q.category);
     if (q.search) params.set('search', q.search);
-    const res = await this.signedRequest(
-      'GET',
-      `/v1/sdk/feedback/posts?${params.toString()}`
-    );
+    const res = await this.signedRequest('GET', `/v1/sdk/feedback/posts?${params.toString()}`);
     const decoded = res.json as {
       posts: Record<string, unknown>[];
       hasMore?: boolean;
@@ -373,31 +450,18 @@ export class SignedClient {
   }
 
   async feedbackPost(id: string): Promise<FeedbackPostDetail> {
-    const res = await this.signedRequest(
-      'GET',
-      `/v1/sdk/feedback/posts/${id}`
-    );
+    const res = await this.signedRequest('GET', `/v1/sdk/feedback/posts/${id}`);
     return feedbackPostDetailFromJson(res.json as Record<string, unknown>);
   }
 
-  async voteFeedback(
-    id: string
-  ): Promise<{ voteCount: number | null; hasVoted: boolean }> {
-    const res = await this.signedRequest(
-      'POST',
-      `/v1/sdk/feedback/posts/${id}/vote`
-    );
+  async voteFeedback(id: string): Promise<{ voteCount: number | null; hasVoted: boolean }> {
+    const res = await this.signedRequest('POST', `/v1/sdk/feedback/posts/${id}/vote`);
     const d = res.json as { voteCount: number | null; hasVoted?: boolean };
     return { voteCount: d.voteCount ?? null, hasVoted: d.hasVoted ?? true };
   }
 
-  async unvoteFeedback(
-    id: string
-  ): Promise<{ voteCount: number | null; hasVoted: boolean }> {
-    const res = await this.signedRequest(
-      'DELETE',
-      `/v1/sdk/feedback/posts/${id}/vote`
-    );
+  async unvoteFeedback(id: string): Promise<{ voteCount: number | null; hasVoted: boolean }> {
+    const res = await this.signedRequest('DELETE', `/v1/sdk/feedback/posts/${id}/vote`);
     const d = res.json as { voteCount: number | null; hasVoted?: boolean };
     return { voteCount: d.voteCount ?? null, hasVoted: d.hasVoted ?? false };
   }
@@ -410,30 +474,17 @@ export class SignedClient {
     const body: Record<string, unknown> = { title: args.title };
     if (args.body) body.body = args.body;
     if (args.category) body.category = args.category;
-    const res = await this.signedRequest(
-      'POST',
-      '/v1/sdk/feedback/posts',
-      body
-    );
+    const res = await this.signedRequest('POST', '/v1/sdk/feedback/posts', body);
     return feedbackPostCreatedFromJson(res.json as Record<string, unknown>);
   }
 
   async commentFeedback(id: string, body: string): Promise<FeedbackComment> {
-    const res = await this.signedRequest(
-      'POST',
-      `/v1/sdk/feedback/posts/${id}/comments`,
-      { body }
-    );
-    return feedbackCommentFromJson(
-      (res.json as { comment: Record<string, unknown> }).comment
-    );
+    const res = await this.signedRequest('POST', `/v1/sdk/feedback/posts/${id}/comments`, { body });
+    return feedbackCommentFromJson((res.json as { comment: Record<string, unknown> }).comment);
   }
 
   async earlyAccessFeedback(id: string): Promise<void> {
-    await this.signedRequest(
-      'POST',
-      `/v1/sdk/feedback/posts/${id}/early-access`
-    );
+    await this.signedRequest('POST', `/v1/sdk/feedback/posts/${id}/early-access`);
   }
 
   async feedbackChangelog(): Promise<ChangelogEntry[]> {
@@ -451,9 +502,7 @@ export class SignedClient {
    * the cue to fall back to SSE. Throws on auth refusal (revoked device) or
    * network, so the transport can latch fatal / go offline respectively.
    */
-  async mintRealtimeToken(): Promise<
-    { token: string; url: string; channel: string } | 'disabled'
-  > {
+  async mintRealtimeToken(): Promise<{ token: string; url: string; channel: string } | 'disabled'> {
     try {
       const res = await this.signedRequest('POST', '/v1/sdk/realtime/token', {});
       const d = res.json as { token: string; url: string; channel: string };
@@ -470,14 +519,18 @@ export class SignedClient {
     }
   }
 
+  /** Mint the one-use, short-lived grant used as the sole SSE credential. */
+  async mintRealtimeConnectGrant(): Promise<string> {
+    const res = await this.signedRequest('POST', '/v1/sdk/realtime/connect-grant');
+    return (res.json as { grant: string }).grant;
+  }
+
   /**
    * Mint a subscription token for a ticket channel (R8 native presence). The
    * end-user gets one only for a ticket they own; being subscribed is what makes
    * them "present" in that conversation.
    */
-  async mintTicketSubToken(
-    ticketId: string
-  ): Promise<{ token: string; channel: string }> {
+  async mintTicketSubToken(ticketId: string): Promise<{ token: string; channel: string }> {
     const res = await this.signedRequest('POST', '/v1/sdk/realtime/subscribe', {
       ticketId,
     });
@@ -497,13 +550,24 @@ export class SignedClient {
     filename?: string;
     width?: number;
     height?: number;
-  }): Promise<{ attachmentId: string; uploadUrl: string; kind: AttachmentKind }> {
-    const payload: Record<string, unknown> = { mime: args.mime, size: args.size };
+  }): Promise<{
+    attachmentId: string;
+    uploadUrl: string;
+    kind: AttachmentKind;
+  }> {
+    const payload: Record<string, unknown> = {
+      mime: args.mime,
+      size: args.size,
+    };
     if (args.filename != null) payload.filename = args.filename;
     if (args.width != null) payload.width = args.width;
     if (args.height != null) payload.height = args.height;
     const res = await this.signedRequest('POST', '/v1/sdk/attachments/sign', payload);
-    const d = res.json as { attachmentId: string; uploadUrl: string; kind?: string };
+    const d = res.json as {
+      attachmentId: string;
+      uploadUrl: string;
+      kind?: string;
+    };
     return {
       attachmentId: d.attachmentId,
       uploadUrl: d.uploadUrl,
@@ -514,19 +578,22 @@ export class SignedClient {
   /** Re-presign a sent image/file attachment whose short-lived GET expired. */
   async refreshAttachmentUrl(id: string): Promise<Attachment> {
     const res = await this.signedRequest('GET', `/v1/sdk/attachments/${id}/url`);
-    return attachmentFromJson(
-      (res.json as { attachment: Record<string, unknown> }).attachment
-    );
+    return attachmentFromJson((res.json as { attachment: Record<string, unknown> }).attachment);
   }
 
-  /** Best-effort device revocation. Failures are swallowed (see reset()). */
+  /** Acknowledged, ordered device revocation. Local key material is retained
+   * when the server does not commit, allowing the host to retry safely. */
   async revokeDevice(): Promise<void> {
     if (this.deviceIdValue == null) return;
-    try {
-      await this.signedRequest('POST', '/v1/sdk/devices/revoke');
-    } catch {
-      // Intentional — sign-out wipes local state regardless of server reply.
-    }
+    await this.serializeIdentityTransition(async () => {
+      const seq = await this.reserveIdentityTransitionSequence();
+      await this.signedRequest(
+        'POST',
+        '/v1/sdk/devices/revoke',
+        { identityTransitionSeq: seq },
+        true,
+      );
+    });
   }
 
   // — Internals ————————————————————————————————————————————————————————
@@ -540,14 +607,14 @@ export class SignedClient {
   private async signedRequest(
     method: string,
     path: string,
-    body?: unknown
+    body?: unknown,
+    identityTransition = false,
   ): Promise<{ json: unknown; headers: Headers }> {
-    const maxAttempts =
-      method === 'GET' ? SignedClient.GET_MAX_ATTEMPTS : 1;
+    const maxAttempts = method === 'GET' ? SignedClient.GET_MAX_ATTEMPTS : 1;
     for (let attempt = 1; ; attempt++) {
       let res: Response;
       try {
-        res = await this.attemptSigned(method, path, body);
+        res = await this.attemptSigned(method, path, body, false, identityTransition);
       } catch (e) {
         if (
           e instanceof ClarioDeskError &&
@@ -555,23 +622,21 @@ export class SignedClient {
           method === 'GET' &&
           attempt < maxAttempts
         ) {
-          await new Promise<void>((r) =>
-            setTimeout(r, this.retryDelayMs(attempt, null))
-          );
+          await new Promise<void>((r) => setTimeout(r, this.retryDelayMs(attempt, null)));
           continue;
         }
         throw e;
       }
       if (res.status >= 200 && res.status < 300) {
+        await this.acceptResponseEpoch(res, identityTransition);
         return { json: await this.parseJson(res), headers: res.headers };
       }
       const retryable = res.status >= 500 || res.status === 429;
       if (retryable && method === 'GET' && attempt < maxAttempts) {
-        await new Promise<void>((r) =>
-          setTimeout(r, this.retryDelayMs(attempt, res))
-        );
+        await new Promise<void>((r) => setTimeout(r, this.retryDelayMs(attempt, res)));
         continue;
       }
+      await this.observeIdentityConflict(res);
       throw await this.mapError(res);
     }
   }
@@ -595,13 +660,14 @@ export class SignedClient {
     method: string,
     path: string,
     body?: unknown,
-    clockResynced = false
+    clockResynced = false,
+    identityTransition = false,
   ): Promise<Response> {
     const deviceId = this.deviceIdValue;
     if (deviceId == null) {
       throw new ClarioDeskError(
         'not_initialized',
-        `bootstrap() must complete before ${method} ${path}`
+        `bootstrap() must complete before ${method} ${path}`,
       );
     }
 
@@ -618,13 +684,15 @@ export class SignedClient {
     const url = new URL(path, this.baseUrl);
     const pathAndQuery = url.pathname + url.search;
 
-    const canonical = requestCanonical({
+    const requestEpoch = this.identityEpochValue;
+    const canonical = requestCanonicalV2({
       method,
       pathAndQuery,
       timestamp: ts,
       nonce,
       contentType,
       bodyHashHex,
+      identityEpoch: identityTransition ? '' : String(requestEpoch),
     });
     const signature = await this.deviceKey.sign(canonical);
 
@@ -633,8 +701,14 @@ export class SignedClient {
       'X-ClarioDesk-Timestamp': ts,
       'X-ClarioDesk-Nonce': nonce,
       'X-ClarioDesk-Signature': base64Encode(signature),
+      'X-ClarioDesk-Signature-Version': '2',
+      'X-ClarioDesk-SDK': `react-native/${SDK_VERSION}`,
+      'X-ClarioDesk-Identity-Protocol': '1',
       Accept: 'application/json',
     };
+    if (!identityTransition) {
+      headers['X-ClarioDesk-Identity-Epoch'] = String(requestEpoch);
+    }
     if (bodyBytes.length > 0) headers['Content-Type'] = contentType;
 
     const controller = new AbortController();
@@ -654,7 +728,7 @@ export class SignedClient {
         'network',
         controller.signal.aborted
           ? `request timed out after ${this.requestTimeoutMs}ms`
-          : ((e as Error).message ?? 'network error')
+          : ((e as Error).message ?? 'network error'),
       );
     } finally {
       clearTimeout(timer);
@@ -666,15 +740,16 @@ export class SignedClient {
       // clock_skew: offset realigned above; one transparent re-sign recovers
       // (bounded — a persistent skew falls through to `unauthorized`).
       if (reason === 'clock_skew' && !clockResynced) {
-        return this.attemptSigned(method, path, body, true);
+        return this.attemptSigned(method, path, body, true, identityTransition);
       }
       // A terminal 401 body (§3: device_revoked / key_expired) maps to
       // `unavailable`; a generic/forgeable 401 stays `unauthorized`.
       const mapped = await this.mapError(res);
       if (mapped.code === 'unavailable') throw mapped;
+      if (reason == null) throw mapped;
       throw new ClarioDeskError(
         'unauthorized',
-        `device signature rejected (${reason ?? 'unknown'})`
+        `device signature rejected (${reason ?? 'unknown'})`,
       );
     }
     // 2xx / 5xx / 429 / other → return raw; the retry/interpret loop decides.
@@ -684,7 +759,7 @@ export class SignedClient {
   private async sendApiKey(
     method: string,
     path: string,
-    body: unknown
+    body: unknown,
   ): Promise<{ json: unknown; headers: Headers }> {
     const url = new URL(path, this.baseUrl);
     const controller = new AbortController();
@@ -696,6 +771,7 @@ export class SignedClient {
         headers: {
           Authorization: `ApiKey ${this.apiKey}`,
           Accept: 'application/json',
+          'X-ClarioDesk-SDK': `react-native/${SDK_VERSION}`,
           ...(body != null ? { 'Content-Type': 'application/json' } : {}),
         },
         signal: controller.signal,
@@ -709,7 +785,7 @@ export class SignedClient {
         'network',
         controller.signal.aborted
           ? `request timed out after ${this.requestTimeoutMs}ms`
-          : ((e as Error).message ?? 'network error')
+          : ((e as Error).message ?? 'network error'),
       );
     } finally {
       clearTimeout(timer);
@@ -732,7 +808,7 @@ export class SignedClient {
       // confusing downstream undefined (Flutter `_decodeJson` parity).
       throw new ClarioDeskError(
         'network',
-        `malformed response (expected JSON, got ${text.length} bytes)`
+        `malformed response (expected JSON, got ${text.length} bytes)`,
       );
     }
   }
@@ -755,7 +831,8 @@ export class SignedClient {
     if (
       errorCode === 'device_revoked' ||
       errorCode === 'key_expired' ||
-      errorCode === 'app_suspended'
+      errorCode === 'app_suspended' ||
+      errorCode === 'app_unavailable'
     ) {
       return new ClarioDeskError('unavailable', message);
     }
@@ -766,7 +843,7 @@ export class SignedClient {
     const code =
       res.status === 400
         ? 'bad_request'
-        : res.status === 401 || res.status === 403
+        : res.status === 401 || res.status === 403 || res.status === 426
           ? 'unauthorized'
           : res.status === 404
             ? 'not_found'
@@ -791,6 +868,8 @@ export class SignedClient {
     this.deviceIdValue = null;
     this.attestationValue = null;
     this.clockOffsetSeconds = 0;
+    this.identityEpochValue = 0;
+    this.identityTransitionSeq = 0;
   }
 
   /** Hard reset: revoke server-side, wipe the local key + stored deviceId. */
@@ -798,6 +877,92 @@ export class SignedClient {
     await this.revokeDevice();
     this.clearInMemory();
     await this.storage.delete(STORED_DEVICE_ID_KEY);
+    await this.storage.delete(IDENTITY_EPOCH_KEY);
+    await this.storage.delete(IDENTITY_TRANSITION_SEQ_KEY);
     await this.deviceKey.delete();
+  }
+
+  private async serializeIdentityTransition<T>(operation: () => Promise<T>): Promise<T> {
+    const predecessor = this.identityTransitionTail;
+    let release!: () => void;
+    this.identityTransitionTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await predecessor;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }
+
+  private async reserveIdentityTransitionSequence(): Promise<number> {
+    const persisted = SignedClient.storedSafeInt(
+      await this.storage.read(IDENTITY_TRANSITION_SEQ_KEY),
+    );
+    const floor = Math.max(persisted, this.identityTransitionSeq);
+    if (floor >= MAX_SAFE_SEQUENCE) {
+      throw new ClarioDeskError(
+        'unavailable',
+        'identity transition counter exhausted; acknowledged reset required',
+      );
+    }
+    this.identityTransitionSeq = floor + 1;
+    // Reserve before network I/O. Sequence gaps are safe; reuse is not.
+    await this.storage.write(IDENTITY_TRANSITION_SEQ_KEY, String(this.identityTransitionSeq));
+    return this.identityTransitionSeq;
+  }
+
+  private async acceptResponseEpoch(
+    response: Response,
+    identityTransition: boolean,
+  ): Promise<void> {
+    const raw = response.headers.get('x-clariodesk-identity-epoch');
+    if (raw == null || raw === '') return;
+    const epoch = Number(raw);
+    if (!Number.isSafeInteger(epoch) || epoch < 0) return;
+    if (!identityTransition && epoch !== this.identityEpochValue) {
+      throw new ClarioDeskError('unauthorized', 'identity_epoch_stale');
+    }
+    if (identityTransition) {
+      this.identityEpochValue = epoch;
+      await this.storage.write(IDENTITY_EPOCH_KEY, String(epoch));
+    }
+  }
+
+  private async observeIdentityConflict(response: Response): Promise<void> {
+    if (response.status !== 409) return;
+    try {
+      const body = (await response.clone().json()) as Record<string, unknown>;
+      const currentSeq = body.currentSeq;
+      if (
+        typeof currentSeq === 'number' &&
+        Number.isSafeInteger(currentSeq) &&
+        currentSeq > this.identityTransitionSeq
+      ) {
+        this.identityTransitionSeq = currentSeq;
+      }
+      const currentEpoch = body.currentEpoch;
+      if (
+        typeof currentEpoch === 'number' &&
+        Number.isSafeInteger(currentEpoch) &&
+        currentEpoch >= 0
+      ) {
+        this.identityEpochValue = currentEpoch;
+      }
+      await this.persistIdentityState();
+    } catch {
+      // Error mapping below remains the public failure path.
+    }
+  }
+
+  private async persistIdentityState(): Promise<void> {
+    await this.storage.write(IDENTITY_EPOCH_KEY, String(this.identityEpochValue));
+    await this.storage.write(IDENTITY_TRANSITION_SEQ_KEY, String(this.identityTransitionSeq));
+  }
+
+  private static storedSafeInt(raw: string | null): number {
+    const value = Number(raw ?? '0');
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0;
   }
 }

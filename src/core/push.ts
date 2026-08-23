@@ -36,7 +36,7 @@ export function hasQuietHours(p: NotificationPreferences): boolean {
 }
 
 export function notificationPreferencesFromJson(
-  json: Record<string, unknown>
+  json: Record<string, unknown>,
 ): NotificationPreferences {
   return {
     pushEnabled: json.pushEnabled !== false,
@@ -48,32 +48,39 @@ export function notificationPreferencesFromJson(
 
 /** A parsed ClarioDesk push payload (the FCM `message.data` map). */
 export interface ClarioPushPayload {
-  /** The discriminator, e.g. `clariodesk.reply` / `clariodesk.status`. */
-  readonly type: string;
-  /** The ticket the notification is about (what openTicketFromPush navigates to). */
-  readonly ticketId: string;
-  /** The specific message, when the push was a reply (absent for status pushes). */
-  readonly messageId: string | null;
+  /** Content-free invalidation discriminator. */
+  readonly type: 'support_state_changed';
+  readonly deviceId: string;
+  readonly identityEpoch: number;
+  readonly eventNonce: string;
 }
 
 /**
- * Parse a raw FCM data map. Returns null unless it's a ClarioDesk payload
- * carrying a ticket id. Tolerant of stringly-typed wire values. Hosts route by
- * this in their shared background/foreground handler so ClarioDesk messages
- * don't collide with the app's own.
+ * Parse the exact privacy-safe v3 envelope. It deliberately contains no
+ * ticket, message, post, customer, preview, badge, or deep-link identifier.
  */
-export function tryParsePushPayload(
-  data: Record<string, unknown>
-): ClarioPushPayload | null {
-  const type = data.type;
-  if (typeof type !== 'string' || !type.startsWith('clariodesk.')) return null;
-  const ticketId = data.ticketId;
-  if (typeof ticketId !== 'string' || ticketId === '') return null;
-  const messageId = data.messageId;
+export function tryParsePushPayload(data: Record<string, unknown>): ClarioPushPayload | null {
+  if (data.type !== 'support_state_changed') return null;
+  const deviceId = data.deviceId;
+  const rawEpoch = data.identityEpoch;
+  const identityEpoch =
+    typeof rawEpoch === 'number' ? rawEpoch : typeof rawEpoch === 'string' ? Number(rawEpoch) : NaN;
+  const eventNonce = data.eventNonce;
+  if (
+    typeof deviceId !== 'string' ||
+    deviceId === '' ||
+    !Number.isSafeInteger(identityEpoch) ||
+    identityEpoch < 0 ||
+    typeof eventNonce !== 'string' ||
+    eventNonce === ''
+  ) {
+    return null;
+  }
   return {
-    type,
-    ticketId,
-    messageId: typeof messageId === 'string' && messageId !== '' ? messageId : null,
+    type: 'support_state_changed',
+    deviceId,
+    identityEpoch,
+    eventNonce,
   };
 }
 

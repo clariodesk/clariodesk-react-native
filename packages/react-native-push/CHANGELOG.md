@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- No functional changes. Version aligned with `@clariodesk/react-native` 0.2.0
+  so the two packages install as a matched pair.
+
 ## 0.1.1
 
 - Added `repository` and `bugs` links (source mirror:

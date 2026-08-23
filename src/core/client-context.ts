@@ -12,7 +12,7 @@
  */
 
 /** Pinned to the package version; bumped on release for dashboard triage. */
-export const SDK_VERSION = '0.1.1';
+export const SDK_VERSION = '0.2.0';
 
 const PER_CALL_TIMEOUT_MS = 1500;
 

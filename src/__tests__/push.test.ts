@@ -11,19 +11,24 @@ import { InMemorySecureStorage } from '../storage/secure-storage';
 
 describe('push payload parsing', () => {
   it('parses a ClarioDesk payload and rejects foreign ones', () => {
-    expect(
-      tryParsePushPayload({ type: 'clariodesk.reply', ticketId: 't1', messageId: 'm1' })
-    ).toEqual({ type: 'clariodesk.reply', ticketId: 't1', messageId: 'm1' });
-    // status push (no messageId)
-    expect(tryParsePushPayload({ type: 'clariodesk.status', ticketId: 't1' })).toEqual({
-      type: 'clariodesk.status',
-      ticketId: 't1',
-      messageId: null,
+    const payload = {
+      type: 'support_state_changed',
+      deviceId: 'dev_1',
+      identityEpoch: '7',
+      eventNonce: 'nonce_1',
+    };
+    expect(tryParsePushPayload(payload)).toEqual({
+      type: 'support_state_changed',
+      deviceId: 'dev_1',
+      identityEpoch: 7,
+      eventNonce: 'nonce_1',
     });
-    // not ours / malformed
-    expect(tryParsePushPayload({ type: 'other.app', ticketId: 't1' })).toBeNull();
-    expect(tryParsePushPayload({ type: 'clariodesk.reply' })).toBeNull();
-    expect(tryParsePushPayload({ type: 'clariodesk.reply', ticketId: '' })).toBeNull();
+    expect(tryParsePushPayload({ ...payload, type: 'clariodesk.reply' })).toBeNull();
+    expect(tryParsePushPayload({ ...payload, deviceId: '' })).toBeNull();
+    expect(tryParsePushPayload({ ...payload, identityEpoch: '-1' })).toBeNull();
+    expect(tryParsePushPayload({ ...payload, eventNonce: '' })).toBeNull();
+    // Content identifiers are not part of the accepted v3 envelope.
+    expect(tryParsePushPayload({ type: 'clariodesk.reply', ticketId: 't1' })).toBeNull();
   });
 
   it('notification prefs default pushEnabled true', () => {
@@ -175,7 +180,9 @@ describe('push registration', () => {
     });
 
     expect((await core.getNotificationPreferences()).pushEnabled).toBe(true);
-    const updated = await core.setNotificationPreferences({ pushEnabled: false });
+    const updated = await core.setNotificationPreferences({
+      pushEnabled: false,
+    });
     expect(updated.pushEnabled).toBe(false);
   });
 

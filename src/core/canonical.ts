@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha256';
 
-import { bytesToHex, utf8Encode } from './bytes';
+import { base64Encode, bytesToHex, utf8Encode } from './bytes';
 
 /**
  * Canonical-string assembly for signed device requests.
@@ -57,8 +57,52 @@ export function requestCanonical(args: {
       args.nonce,
       args.contentType,
       args.bodyHashHex,
-    ].join('\n')
+    ].join('\n'),
   );
+}
+
+/** Identity protocol v1 canonicalization. The identity epoch is deliberately
+ * empty only on ordered identity-control transitions whose signed JSON body
+ * carries `identityTransitionSeq`. */
+export function requestCanonicalV2(args: {
+  method: string;
+  pathAndQuery: string;
+  timestamp: string;
+  nonce: string;
+  contentType: string;
+  bodyHashHex: string;
+  identityEpoch: string;
+}): Uint8Array {
+  return utf8Encode(
+    [
+      'clariodesk-request-signature-v2',
+      args.method,
+      args.pathAndQuery,
+      args.timestamp,
+      args.nonce,
+      args.contentType,
+      args.bodyHashHex,
+      '2',
+      '1',
+      args.identityEpoch,
+    ].join('\n'),
+  );
+}
+
+function base64Url(bytes: Uint8Array): string {
+  return base64Encode(bytes).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+/** RFC 7638 P-256 JWK thumbprint from a standard P-256 SPKI-DER key. */
+export function p256JwkThumbprint(spkiDer: Uint8Array): string {
+  if (spkiDer.length < 65 || spkiDer[spkiDer.length - 65] !== 0x04) {
+    throw new Error('invalid P-256 SPKI public key');
+  }
+  const point = spkiDer.slice(spkiDer.length - 65);
+  const x = base64Url(point.slice(1, 33));
+  const y = base64Url(point.slice(33, 65));
+  const canonicalJwk = `{"crv":"P-256","kty":"EC","x":"${x}","y":"${y}"}`;
+  return base64Url(sha256(utf8Encode(canonicalJwk)));
 }
 
 /**

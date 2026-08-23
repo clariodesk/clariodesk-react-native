@@ -144,7 +144,8 @@ export function ThreadScreen({ ticketId }: { ticketId: string }): React.ReactEle
   };
 
   const isResolved = ticket?.status === 'resolved' || ticket?.status === 'closed';
-  const showCsatBlock = isResolved && !replying;
+  const showCsatBlock =
+    isResolved && !replying && ClarioDesk.isFeatureEnabled('csat');
 
   const onOpenAttachment = (media: Attachment[], initial: Attachment): void => {
     const idx = Math.max(0, media.findIndex((a) => a.id === initial.id));

@@ -48,6 +48,11 @@ import type {
   Ticket,
 } from './core/models';
 import type { ClarioPushPayload, NotificationPreferences } from './core/push';
+import type { IdentityMode } from './core/identity';
+import type {
+  SdkFeatureFlags,
+  SdkNotice,
+} from './core/sdk-config';
 import { MAX_ATTACHMENTS_PER_MESSAGE, type MediaPicker } from './core/attachments';
 import { deriveBugSubject } from './ui/derive-subject';
 import type {
@@ -59,13 +64,9 @@ import type {
   FeedbackPostDetail,
 } from './core/feedback-models';
 
-export type {
-  MediaPicker,
-  ImageNormalizer,
-  Uploader,
-  PickedAsset,
-} from './core/attachments';
+export type { MediaPicker, ImageNormalizer, Uploader, PickedAsset } from './core/attachments';
 export type { UploadProgressHandle } from './core/clariodesk-core';
+export type { IdentityMode, IdentityTokenProvider } from './core/identity';
 export type {
   FeedbackBoard,
   FeedbackStatus,
@@ -97,11 +98,7 @@ export {
   isAttachmentUrlStale,
   isVideoReady,
 } from './core/models';
-export type {
-  PushTokenProvider,
-  NotificationPreferences,
-  ClarioPushPayload,
-} from './core/push';
+export type { PushTokenProvider, NotificationPreferences, ClarioPushPayload } from './core/push';
 export { hasQuietHours } from './core/push';
 import type { ClarioDeskDiagnostics } from './core/errors';
 export {
@@ -116,11 +113,12 @@ export type { DeviceInfoProvider } from './core/client-context';
 export type { DeviceKey, KeyAttestation, DevicePlatform } from './device-key';
 export type { SecureStorage } from './storage/secure-storage';
 export { InMemorySecureStorage } from './storage/secure-storage';
+export type { InitOptions, ClarioDeskState, ConnectivityProvider } from './core/clariodesk-core';
 export type {
-  InitOptions,
-  ClarioDeskState,
-  ConnectivityProvider,
-} from './core/clariodesk-core';
+  SdkFeatureFlags,
+  SdkNotice,
+  SdkRuntimeConfig,
+} from './core/sdk-config';
 
 /** Tail cap for host-collected logs: the last 16 KB (bytes). */
 const BUG_LOGS_TAIL_BYTES = 16 * 1024;
@@ -140,9 +138,7 @@ interface FileSystemModule {
 function tryLoadFileSystem(): FileSystemModule | null {
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const mod = require('expo-file-system') as
-      | FileSystemModule
-      | { default?: FileSystemModule };
+    const mod = require('expo-file-system') as FileSystemModule | { default?: FileSystemModule };
     const resolved =
       typeof (mod as FileSystemModule).writeAsStringAsync === 'function'
         ? (mod as FileSystemModule)
@@ -185,7 +181,7 @@ function utf8ByteTail(raw: string): { text: string; sizeBytes: number } {
  * are opt-in and best-effort, never an error). **Never throws.**
  */
 async function buildBugLogsAttachment(
-  collector: (() => Promise<string | null>) | undefined
+  collector: (() => Promise<string | null>) | undefined,
 ): Promise<OutgoingAttachment | null> {
   if (!collector) return null;
   try {
@@ -222,13 +218,34 @@ export const ClarioDesk = {
     return ClarioDeskCore.instance.init(opts);
   },
 
-  /** Attach a label to the device's end-user record. Pure metadata. */
+  /** Attach verified identity when a token/provider is supplied. Without one,
+   * only unverified display metadata is updated. Proof failure never falls
+   * back to labels.
+   *
+   * `externalId` must be your auth system's stable user id (Firebase
+   * `user.uid`, Clerk `user.id`, Auth0 `user.sub`) — never an auth token,
+   * which rotates, and never an email, which is reassignable. See
+   * https://docs.clariodesk.com/concepts/identity-lifecycle. */
   identify(opts: {
     externalId?: string;
+    name?: string;
     email?: string;
     traits?: Record<string, unknown>;
+    identityToken?: string;
+    identityMode?: IdentityMode;
   }): Promise<void> {
     return ClarioDeskCore.instance.identify(opts);
+  },
+
+  /** RFC 7638 thumbprint that the host identity token must bind in `cnf.jkt`. */
+  deviceThumbprint(): Promise<string> {
+    return ClarioDeskCore.instance.deviceThumbprint();
+  },
+
+  /** Detach this installation from the verified subject and continue as a
+   * fresh anonymous customer, without rotating the device key. */
+  clearIdentity(): Promise<void> {
+    return ClarioDeskCore.instance.clearIdentity();
   },
 
   createTicket(opts: {
@@ -291,7 +308,7 @@ export const ClarioDesk = {
   sendMessage(
     ticketId: string,
     body: string,
-    opts?: { attachments?: OutgoingAttachment[] }
+    opts?: { attachments?: OutgoingAttachment[] },
   ): Promise<Message> {
     return ClarioDeskCore.instance.sendMessage(ticketId, body, opts);
   },
@@ -350,11 +367,7 @@ export const ClarioDesk = {
    * (the pre-built UI gates this). Throws on failure so the caller can surface a
    * retry; on success the cached ticket updates with the rating.
    */
-  submitCsat(
-    ticketId: string,
-    score: number,
-    opts?: { comment?: string }
-  ): Promise<void> {
+  submitCsat(ticketId: string, score: number, opts?: { comment?: string }): Promise<void> {
     return ClarioDeskCore.instance.submitCsat(ticketId, score, opts);
   },
 
@@ -425,10 +438,7 @@ export const ClarioDesk = {
   },
 
   /** Subscribe to a single ticket's live message thread. */
-  subscribeMessages(
-    ticketId: string,
-    listener: (messages: Message[]) => void
-  ): () => void {
+  subscribeMessages(ticketId: string, listener: (messages: Message[]) => void): () => void {
     return ClarioDeskCore.instance.subscribeMessages(ticketId, listener);
   },
 
@@ -442,9 +452,7 @@ export const ClarioDesk = {
    * `connected`, `reconnecting` on a transient drop, `disconnected` when
    * offline, `fatal` when the device is revoked (the host must call `reset()`).
    */
-  subscribeConnection(
-    listener: (state: ClarioDeskConnectionState) => void
-  ): () => void {
+  subscribeConnection(listener: (state: ClarioDeskConnectionState) => void): () => void {
     return ClarioDeskCore.instance.subscribeConnection(listener);
   },
 
@@ -454,25 +462,20 @@ export const ClarioDesk = {
   },
 
   /** Subscribe to whether support is currently typing in `ticketId`. */
-  subscribeTyping(
-    ticketId: string,
-    listener: (typing: boolean) => void
-  ): () => void {
+  subscribeTyping(ticketId: string, listener: (typing: boolean) => void): () => void {
     return ClarioDeskCore.instance.subscribeTyping(ticketId, listener);
   },
 
   /** Subscribe to the per-conversation sync lifecycle for `ticketId`. */
-  subscribeSync(
-    ticketId: string,
-    listener: (state: ConversationSyncState) => void
-  ): () => void {
+  subscribeSync(ticketId: string, listener: (state: ConversationSyncState) => void): () => void {
     return ClarioDeskCore.instance.subscribeSync(ticketId, listener);
   },
 
   /**
    * Tear down all state: best-effort revoke the device server-side, wipe the
    * key + stored deviceId, close SSE, empty caches. The next init() registers a
-   * fresh device. Call on sign-out or full user-switch.
+   * fresh device. This deprovisions one installation; verified-identity
+   * logout/switch uses clearIdentity(), and customer erase is separate.
    */
   reset(): Promise<void> {
     return ClarioDeskCore.instance.reset();
@@ -494,6 +497,21 @@ export const ClarioDesk = {
    *  consumes it to self-hide the launcher when support goes unavailable. */
   subscribeAvailability(listener: (available: boolean) => void): () => void {
     return ClarioDeskCore.instance.subscribeAvailability(listener);
+  },
+
+  /** Server-driven compatibility/update notice for this SDK session. */
+  get currentNotice(): SdkNotice | null {
+    return ClarioDeskCore.instance.currentNotice;
+  },
+
+  /** Replays the current server-driven notice, then emits session changes. */
+  subscribeNotice(listener: (notice: SdkNotice | null) => void): () => void {
+    return ClarioDeskCore.instance.subscribeNotice(listener);
+  },
+
+  /** Whether a remotely controlled subsystem is enabled for this SDK/version. */
+  isFeatureEnabled(feature: keyof SdkFeatureFlags): boolean {
+    return ClarioDeskCore.instance.isFeatureEnabled(feature);
   },
 
   get isInitialized(): boolean {
@@ -527,9 +545,7 @@ export const ClarioDesk = {
     vote(id: string): Promise<{ voteCount: number | null; hasVoted: boolean }> {
       return ClarioDeskCore.instance.voteFeedback(id);
     },
-    unvote(
-      id: string
-    ): Promise<{ voteCount: number | null; hasVoted: boolean }> {
+    unvote(id: string): Promise<{ voteCount: number | null; hasVoted: boolean }> {
       return ClarioDeskCore.instance.unvoteFeedback(id);
     },
     submitPost(args: {

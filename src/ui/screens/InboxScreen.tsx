@@ -19,7 +19,7 @@ import { relativeShort } from '../time';
 import { NewConversationBody } from './NewConversationScreen';
 
 function isActive(t: Ticket): boolean {
-  return t.status === 'open' || t.status === 'pending';
+  return t.status === 'open' || t.status === 'pending' || t.status === 'unknown';
 }
 
 function byRecent(a: Ticket, b: Ticket): number {
