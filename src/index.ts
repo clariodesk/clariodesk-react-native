@@ -47,7 +47,12 @@ import type {
   OutgoingAttachment,
   Ticket,
 } from './core/models';
-import type { ClarioPushPayload, NotificationPreferences } from './core/push';
+import type {
+  ClarioPushPayload,
+  ClarioPushTarget,
+  NotificationPreferences,
+  SupportSurface,
+} from './core/push';
 import type { IdentityMode } from './core/identity';
 import type {
   SdkFeatureFlags,
@@ -98,7 +103,13 @@ export {
   isAttachmentUrlStale,
   isVideoReady,
 } from './core/models';
-export type { PushTokenProvider, NotificationPreferences, ClarioPushPayload } from './core/push';
+export type {
+  PushTokenProvider,
+  NotificationPreferences,
+  ClarioPushPayload,
+  ClarioPushTarget,
+  SupportSurface,
+} from './core/push';
 export { hasQuietHours } from './core/push';
 import type { ClarioDeskDiagnostics } from './core/errors';
 export {
@@ -390,13 +401,31 @@ export const ClarioDesk = {
     return ClarioDeskCore.instance.parsePushPayload(data);
   },
 
-  /** Call from your notification-tap handler. If `data` is ours, emits the
-   *  ticket on the push-opened stream and returns the parsed payload. */
+  /** Call from your notification-tap handler. Validates the current
+   *  device/identity invalidation and refreshes authorized state. Identity-v3
+   *  payloads contain no ticket id; custom UI opens its support inbox. */
   openTicketFromPush(data: Record<string, unknown>): ClarioPushPayload | null {
     return ClarioDeskCore.instance.openTicketFromPush(data);
   },
 
-  /** Subscribe to ticket ids to open, driven by `openTicketFromPush`. Non-replay. */
+  /** Resolve a notification tap through the signed backend. The raw push
+   *  remains target-free; old/expired deliveries safely open the inbox. */
+  resolvePushTarget(data: Record<string, unknown>): Promise<ClarioPushTarget | null> {
+    return ClarioDeskCore.instance.resolvePushTarget(data);
+  },
+
+  /** Assert the exact focused support route. Prebuilt UI calls this
+   *  automatically; custom navigation should call it on focus. */
+  setVisibleSupportSurface(surface: SupportSurface): Promise<void> {
+    return ClarioDeskCore.instance.setVisibleSupportSurface(surface);
+  },
+
+  /** Clear the focused-route hint on blur/dismiss. */
+  clearVisibleSupportSurface(): Promise<void> {
+    return ClarioDeskCore.instance.clearVisibleSupportSurface();
+  },
+
+  /** Reserved non-replay navigation stream. Generic v3 pushes emit no ids. */
   subscribePushOpened(listener: (ticketId: string) => void): () => void {
     return ClarioDeskCore.instance.subscribePushOpened(listener);
   },

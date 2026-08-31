@@ -14,6 +14,7 @@ import {
   type ClarioDeskState,
   type ConversationSyncState,
   type Message,
+  type SupportSurface,
   type Ticket,
 } from '../index';
 
@@ -113,12 +114,34 @@ export function useSync(ticketId: string): ConversationSyncState {
 }
 
 /**
- * Run `handler` with the ticket id whenever a ClarioDesk push is opened (driven
- * by `openTicketFromPush`). Use it to navigate to the conversation. Non-replay:
- * only taps that happen while mounted are delivered.
+ * Reserved non-replay navigation hook. Identity-v3 generic pushes contain no
+ * ticket id and therefore emit nothing here; custom UI handles a non-null
+ * `openTicketFromPush` result by opening its support inbox.
  */
 export function usePushOpened(handler: (ticketId: string) => void): void {
   const ref = useRef(handler);
   ref.current = handler;
   useEffect(() => ClarioDesk.subscribePushOpened((id) => ref.current(id)), []);
+}
+
+/** Keep a custom support route's attention lease aligned with navigation
+ * focus. Pass `useIsFocused()` (or equivalent) as `focused`. */
+export function useVisibleSupportSurface(
+  surface: SupportSurface | null,
+  focused = true,
+): void {
+  const kind = surface?.kind ?? null;
+  const ticketId = surface?.kind === 'ticket' ? surface.ticketId : null;
+  useEffect(() => {
+    if (!focused || kind == null) {
+      void ClarioDesk.clearVisibleSupportSurface();
+      return;
+    }
+    void ClarioDesk.setVisibleSupportSurface(
+      kind === 'ticket' && ticketId != null ? { kind, ticketId } : { kind: 'inbox' },
+    );
+    return () => {
+      void ClarioDesk.clearVisibleSupportSurface();
+    };
+  }, [focused, kind, ticketId]);
 }

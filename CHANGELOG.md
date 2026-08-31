@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+Adds no-loss, attention-aware support push in parity with Flutter 0.3.0.
+
+- Prebuilt inbox/thread routes automatically assert their exact visible
+  support surface; app background clears the lease immediately and resume
+  restores it only if the route remains focused.
+- Custom UIs can use `setVisibleSupportSurface`,
+  `clearVisibleSupportSurface`, or `useVisibleSupportSurface`.
+- Realtime deliveries are acknowledged only after the matching focused route
+  receives a render frame. Otherwise the server sends the alert immediately,
+  with a two-second maximum stale-lease fallback—never a 30-second blind spot.
+- Push payloads carry only an opaque `deliveryId`; `resolvePushTarget` obtains
+  the authorized ticket/inbox destination through a signed request.
+- The prebuilt UI exports `openFromPush` for resolve-and-navigate handling.
+
 ## 0.2.0
 
 Adds verified customer identity: with a host-signed or OIDC identity token,

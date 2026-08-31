@@ -23,6 +23,7 @@ export { ClarioDeskProvider, type ClarioDeskProviderProps } from './ClarioDeskPr
 export {
   openInbox,
   openTicket,
+  openFromPush,
   openNewConversation,
   openBugReport,
   openBoard,

@@ -55,11 +55,14 @@ class FakeSocket implements MinimalXhr {
 }
 
 function makeFetch() {
+  const calls: Array<{ path: string; method: string; body: Record<string, unknown> | null }> = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const path = new URL(url).pathname;
     const method = init?.method ?? 'GET';
+    const body = init?.body != null ? JSON.parse(String(init.body)) : null;
+    calls.push({ path, method, body });
     const headers = { 'X-Server-Time': String(Math.floor(Date.now() / 1000)) };
     const json = (b: unknown, status = 200) =>
       new Response(JSON.stringify(b), {
@@ -70,6 +73,8 @@ function makeFetch() {
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
     if (path === '/v1/sdk/realtime/connect-grant') return json({ grant: 'grant_test' });
+    if (path === '/v1/sdk/push/visibility' || path === '/v1/sdk/push/ack')
+      return new Response(null, { status: 204, headers });
     if (path === '/v1/sdk/tickets' && method === 'GET')
       return json({ tickets: [ticketJson()], agentsOnline: false });
     if (path === '/v1/sdk/devices/revoke') return new Response(null, { status: 204, headers });
@@ -78,7 +83,7 @@ function makeFetch() {
       return json({ ticket: ticketJson(getMatch[1]), messages: [] });
     return new Response('not found', { status: 404 });
   }) as typeof fetch;
-  return { fetchImpl };
+  return { fetchImpl, calls };
 }
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -97,14 +102,14 @@ afterEach(async () => {
   if (core.isInitialized) await core.reset();
 });
 
-async function bootSse(factory: () => MinimalXhr): Promise<void> {
+async function bootSse(factory: () => MinimalXhr, fetchImpl = makeFetch().fetchImpl): Promise<void> {
   const storage = new InMemorySecureStorage();
   await core.init({
     apiKey: 'pk_test_x',
     baseUrl: 'https://api.test',
     secureStorage: storage,
     deviceKey: new SoftwareDeviceKey(storage),
-    fetchImpl: makeFetch().fetchImpl,
+    fetchImpl,
     // SSE-event tests must NOT default to Centrifugo (see repo memory).
     experimentalCentrifugo: false,
     xhrFactory: factory,
@@ -203,6 +208,37 @@ describe('realtime connection + sync state', () => {
     await flush();
 
     expect(latest.some((m) => m.id === 'srv-1' && m.body === 'live reply')).toBe(true);
+  });
+
+  it('acks only after a realtime event reaches the asserted support route', async () => {
+    const sockets: FakeSocket[] = [];
+    const backend = makeFetch();
+    await bootSse(() => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    }, backend.fetchImpl);
+
+    core.subscribeMessages('t1', () => {});
+    await waitFor(() => sockets.length >= 1);
+    sockets[0]!.connect();
+    await core.setVisibleSupportSurface({ kind: 'ticket', ticketId: 't1' });
+
+    sockets[0]!.push(JSON.stringify({
+      kind: 'ticket.message_added',
+      deliveryId: 'd49e2f4e-cfb7-4a14-b26e-74d14d64fa12',
+      ticket: ticketJson('t1'),
+      message: {
+        id: 'srv-ack', ticketId: 't1', authorType: 'agent', body: 'render me', createdAt: ISO,
+      },
+    }));
+
+    await waitFor(() => backend.calls.some((c) => c.path === '/v1/sdk/push/ack'));
+    expect(backend.calls.find((c) => c.path === '/v1/sdk/push/ack')?.body).toEqual({
+      deliveryId: 'd49e2f4e-cfb7-4a14-b26e-74d14d64fa12',
+      deviceId: 'dev_test',
+      identityEpoch: 0,
+    });
   });
 
   it('silently skips a future SSE event kind', async () => {

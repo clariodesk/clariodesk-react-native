@@ -31,7 +31,13 @@ import {
   feedbackPostDetailFromJson,
   feedbackPostFromJson,
 } from './feedback-models';
-import { type NotificationPreferences, notificationPreferencesFromJson } from './push';
+import {
+  type ClarioPushPayload,
+  type ClarioPushTarget,
+  type NotificationPreferences,
+  type SupportSurface,
+  notificationPreferencesFromJson,
+} from './push';
 import { randomNonceBase64 } from './rng';
 import type { DeviceKey, DevicePlatform, KeyAttestation } from '../device-key';
 import type { SecureStorage } from '../storage/secure-storage';
@@ -362,8 +368,10 @@ export class SignedClient {
    * the response — the self-correcting refresh for the conversation header's
    * "Active now" subtitle. Returns false on an older server.
    */
-  async presenceHeartbeat(): Promise<boolean> {
-    const res = await this.signedRequest('POST', '/v1/sdk/presence/heartbeat', {});
+  async presenceHeartbeat(supportSurface?: SupportSurface): Promise<boolean> {
+    const res = await this.signedRequest('POST', '/v1/sdk/presence/heartbeat', {
+      ...(supportSurface == null ? {} : { supportSurface }),
+    });
     return (res.json as { agentsOnline?: boolean }).agentsOnline ?? false;
   }
 
@@ -379,6 +387,36 @@ export class SignedClient {
     const payload: Record<string, unknown> = { token };
     if (opts?.sdkVersion != null) payload.sdkVersion = opts.sdkVersion;
     await this.signedRequest('POST', '/v1/sdk/devices/push-token', payload);
+  }
+
+  async setVisibleSupportSurface(surface: SupportSurface): Promise<void> {
+    await this.signedRequest('PUT', '/v1/sdk/push/visibility', surface);
+  }
+
+  async clearVisibleSupportSurface(): Promise<void> {
+    await this.signedRequest('DELETE', '/v1/sdk/push/visibility');
+  }
+
+  async acknowledgeVisibleDelivery(deliveryId: string): Promise<void> {
+    if (this.deviceIdValue == null || deliveryId === '') return;
+    await this.signedRequest('POST', '/v1/sdk/push/ack', {
+      deliveryId,
+      deviceId: this.deviceIdValue,
+      identityEpoch: this.identityEpochValue,
+    });
+  }
+
+  async resolvePushTarget(payload: ClarioPushPayload): Promise<ClarioPushTarget> {
+    if (payload.deliveryId == null) return { kind: 'inbox' };
+    const res = await this.signedRequest('POST', '/v1/sdk/push/resolve', {
+      deliveryId: payload.deliveryId,
+      deviceId: payload.deviceId,
+      identityEpoch: payload.identityEpoch,
+    });
+    const target = res.json as { kind?: unknown; ticketId?: unknown };
+    return target.kind === 'ticket' && typeof target.ticketId === 'string'
+      ? { kind: 'ticket', ticketId: target.ticketId }
+      : { kind: 'inbox' };
   }
 
   async getNotificationPreferences(): Promise<NotificationPreferences> {

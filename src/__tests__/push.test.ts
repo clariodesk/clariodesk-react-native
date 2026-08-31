@@ -16,12 +16,14 @@ describe('push payload parsing', () => {
       deviceId: 'dev_1',
       identityEpoch: '7',
       eventNonce: 'nonce_1',
+      deliveryId: 'd49e2f4e-cfb7-4a14-b26e-74d14d64fa12',
     };
     expect(tryParsePushPayload(payload)).toEqual({
       type: 'support_state_changed',
       deviceId: 'dev_1',
       identityEpoch: 7,
       eventNonce: 'nonce_1',
+      deliveryId: 'd49e2f4e-cfb7-4a14-b26e-74d14d64fa12',
     });
     expect(tryParsePushPayload({ ...payload, type: 'clariodesk.reply' })).toBeNull();
     expect(tryParsePushPayload({ ...payload, deviceId: '' })).toBeNull();
@@ -118,6 +120,8 @@ function makeFetch() {
       return json({ challenge: 'Y2g=', challengeExpiresAt: 0, serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices') return json({ deviceId: 'dev_test', serverTime: 0 }, 201);
     if (path === '/v1/sdk/devices/push-token') return json({ ok: true });
+    if (path === '/v1/sdk/push/visibility') return new Response(null, { status: 204, headers });
+    if (path === '/v1/sdk/push/resolve') return json({ kind: 'ticket', ticketId: 'ticket-7' });
     if (path === '/v1/sdk/push/preferences') {
       if (method === 'GET') return json({ preferences: { pushEnabled: true } });
       return json({ preferences: { pushEnabled: false, ...(body ?? {}) } });
@@ -200,5 +204,51 @@ describe('push registration', () => {
     });
     for (let i = 0; i < 3; i++) await flush();
     expect(calls.some((c) => c.path === '/v1/sdk/devices/push-token')).toBe(false);
+  });
+
+  it('asserts focused support visibility and securely resolves a push target', async () => {
+    const { fetchImpl, calls } = makeFetch();
+    const storage = new InMemorySecureStorage();
+    await core.init({
+      apiKey: 'pk_test_x',
+      baseUrl: 'https://api.test',
+      secureStorage: storage,
+      deviceKey: new SoftwareDeviceKey(storage),
+      fetchImpl,
+      experimentalCentrifugo: false,
+      xhrFactory,
+    });
+
+    await core.setVisibleSupportSurface({ kind: 'ticket', ticketId: 'ticket-7' });
+    expect(calls.find((c) => c.path === '/v1/sdk/push/visibility' && c.method === 'PUT')?.body)
+      .toEqual({ kind: 'ticket', ticketId: 'ticket-7' });
+
+    const lifecycle = core as unknown as { onAppStateChange(state: string): void };
+    lifecycle.onAppStateChange('background');
+    await flush();
+    expect(calls.some((c) => c.path === '/v1/sdk/push/visibility' && c.method === 'DELETE'))
+      .toBe(true);
+    lifecycle.onAppStateChange('active');
+    for (let i = 0; i < 3; i++) await flush();
+    expect(calls.filter((c) => c.path === '/v1/sdk/push/visibility' && c.method === 'PUT'))
+      .toHaveLength(2);
+
+    const target = await core.resolvePushTarget({
+      type: 'support_state_changed',
+      deviceId: 'dev_test',
+      identityEpoch: '0',
+      eventNonce: 'nonce-7',
+      deliveryId: 'd49e2f4e-cfb7-4a14-b26e-74d14d64fa12',
+    });
+    expect(target).toEqual({ kind: 'ticket', ticketId: 'ticket-7' });
+    expect(calls.find((c) => c.path === '/v1/sdk/push/resolve')?.body).toEqual({
+      deliveryId: 'd49e2f4e-cfb7-4a14-b26e-74d14d64fa12',
+      deviceId: 'dev_test',
+      identityEpoch: 0,
+    });
+
+    await core.clearVisibleSupportSurface();
+    expect(calls.some((c) => c.path === '/v1/sdk/push/visibility' && c.method === 'DELETE'))
+      .toBe(true);
   });
 });

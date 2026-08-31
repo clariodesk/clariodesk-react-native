@@ -168,9 +168,32 @@ messaging().setBackgroundMessageHandler(async (msg) => {
 });
 ```
 
-On a notification tap call `ClarioDesk.openTicketFromPush(data)` (or the
-`usePushOpened` hook) to navigate. **Registering the background handler in
-`index.js` at startup is the #1 push setup-failure cause** — make sure it runs.
+On a notification tap in `0.3.0+`, resolve the opaque delivery through the
+signed SDK, then navigate with the returned authorized target:
+
+```ts
+const target = await ClarioDesk.resolvePushTarget(data);
+if (target?.kind === 'ticket') navigation.navigate('SupportTicket', { ticketId: target.ticketId });
+else if (target?.kind === 'inbox') navigation.navigate('SupportInbox');
+```
+
+With the prebuilt UI, call `openFromPush(data)` from
+`@clariodesk/react-native/ui`. Handle both `onNotificationOpenedApp` and the
+killed-app `getInitialNotification()` after navigation is ready. Never read a
+raw `ticketId` from the privacy-safe payload. **Registering the background
+handler in `index.js` at startup is the #1 push setup-failure cause.**
+
+The prebuilt inbox/thread reports focus automatically. Custom screens use the
+focus-aware hook (for example with React Navigation's `useIsFocused`):
+
+```ts
+useVisibleSupportSurface({ kind: 'ticket', ticketId }, useIsFocused());
+// Use { kind: 'inbox' } for the support inbox.
+```
+
+Only the focused inbox or matching ticket can suppress its exact rendered
+delivery. Background/outside support alerts immediately; a stale lease waits
+at most two seconds for an acknowledgement, never 30 seconds.
 
 ## Attachments
 
@@ -192,7 +215,8 @@ per-tile progress (`attachmentUploadProgress(stubId)`). ≤4/msg, 10 MB image /
 setTyping · submitCsat · fetchTickets · fetchTicket · reset · isInitialized ·
 isIdentified`, the reactive `subscribeTickets/Messages/Typing/AgentPresence/
 Connection/Sync/State/PushOpened`, push (`registerPushToken · isClarioMessage ·
-parsePushPayload · openTicketFromPush · get/setNotificationPreferences`), and
+parsePushPayload · resolvePushTarget · set/clearVisibleSupportSurface ·
+get/setNotificationPreferences`), and
 attachments (`attachmentUploadProgress · refreshAttachmentUrl`). Hooks mirror the
 subscriptions. All types (`Ticket`, `Message`, `Attachment`, `readStateOf`,
 `ClarioDeskError`, …) are exported.

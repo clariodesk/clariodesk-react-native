@@ -11,6 +11,7 @@
 import { useEffect, useReducer } from 'react';
 
 import type { OutgoingAttachment } from '../core/models';
+import { ClarioDesk } from '../index';
 import { tryCaptureScreen } from './capture';
 
 /** A route on the modal stack. */
@@ -99,6 +100,16 @@ export function openInbox(): void {
 /** Open straight to a single conversation thread. */
 export function openTicket(ticketId: string): void {
   send({ type: 'present', route: { name: 'thread', ticketId } });
+}
+
+/** Resolve a notification's opaque delivery handle, then open the authorized
+ * prebuilt destination. Returns false for a foreign/stale-device payload. */
+export async function openFromPush(data: Record<string, unknown>): Promise<boolean> {
+  const target = await ClarioDesk.resolvePushTarget(data);
+  if (target == null) return false;
+  if (target.kind === 'ticket') openTicket(target.ticketId);
+  else openInbox();
+  return true;
 }
 
 /** Open straight to the new-conversation composer. */

@@ -26,8 +26,10 @@ import { SseTransport } from './realtime/sse-transport';
 import type { RealtimeTransport, RealtimeTransportCallbacks } from './realtime/transport';
 import {
   type ClarioPushPayload,
+  type ClarioPushTarget,
   type NotificationPreferences,
   type PushTokenProvider,
+  type SupportSurface,
   PushOpenedEmitter,
   tryParsePushPayload,
 } from './push';
@@ -260,6 +262,9 @@ export class ClarioDeskCore {
   private registeredToken: string | null = null;
   private tokenRefreshUnsub: (() => void) | null = null;
   private readonly pushOpened = new PushOpenedEmitter();
+  private visibleSupportSurface: SupportSurface | null = null;
+  private surfaceMutationTail: Promise<void> = Promise.resolve();
+  private readonly visibilityAcksInFlight = new Set<string>();
 
   // Attachments (seams + per-send upload state).
   private mediaPicker?: MediaPicker;
@@ -471,6 +476,9 @@ export class ClarioDeskCore {
     this.teardownAppState();
     this.teardownConnectivity();
     this.teardownPush();
+    this.visibleSupportSurface = null;
+    this.visibilityAcksInFlight.clear();
+    this.surfaceMutationTail = Promise.resolve();
     this.generation++;
     this.tickets.next([]);
     this.messagesByTicket.forEach((s) => s.clearListeners());
@@ -822,6 +830,9 @@ export class ClarioDeskCore {
   }
 
   private async afterIdentityBoundaryChanged(): Promise<void> {
+    this.visibleSupportSurface = null;
+    this.visibilityAcksInFlight.clear();
+    await this.clearRemoteVisibleSupportSurface();
     await this.stopRealtimeForIdentityTransition();
     await this.quarantineIdentityState();
     try {
@@ -848,6 +859,8 @@ export class ClarioDeskCore {
    * The durable outbox is intentionally discarded: its ticket identifiers and
    * pending attachment bindings cannot cross an account boundary safely. */
   private async quarantineIdentityState(): Promise<void> {
+    this.visibleSupportSurface = null;
+    this.visibilityAcksInFlight.clear();
     this.generation++;
     this.tickets.next([]);
     this.messagesByTicket.forEach((subject) => subject.clearListeners());
@@ -1237,6 +1250,9 @@ export class ClarioDeskCore {
     this.teardownConnectivity();
     this.teardownPush();
     this.pushOpened.clear();
+    this.visibleSupportSurface = null;
+    this.visibilityAcksInFlight.clear();
+    this.surfaceMutationTail = Promise.resolve();
     await this.transport?.stop();
     this.transport = null;
     this.transportRunner = null;
@@ -1820,7 +1836,7 @@ export class ClarioDeskCore {
     if (api == null) return;
     const gen = this.generation;
     // Best-effort: presence is cosmetic and must never surface to the host.
-    void api.presenceHeartbeat().then(
+    void api.presenceHeartbeat(this.visibleSupportSurface ?? undefined).then(
       (agentsOnline) => {
         if (gen === this.generation) this.setAgentPresence(agentsOnline);
       },
@@ -1902,6 +1918,75 @@ export class ClarioDeskCore {
     const payload = this.currentPushPayload(data);
     if (payload != null) this.catchUpAfterReconnect();
     return payload;
+  }
+
+  /** Resolve a valid notification to an authorized destination. Old payloads
+   *  and expired targets safely fall back to the support inbox. */
+  async resolvePushTarget(data: Record<string, unknown>): Promise<ClarioPushTarget | null> {
+    const payload = this.currentPushPayload(data);
+    if (payload == null) return null;
+    if (payload.deliveryId == null) {
+      this.catchUpAfterReconnect();
+      return { kind: 'inbox' };
+    }
+    try {
+      const api = await this.ensureReady();
+      const target = await api.resolvePushTarget(payload);
+      this.catchUpAfterReconnect();
+      return target;
+    } catch {
+      this.catchUpAfterReconnect();
+      return { kind: 'inbox' };
+    }
+  }
+
+  async setVisibleSupportSurface(surface: SupportSurface): Promise<void> {
+    if (surface.kind === 'ticket' && surface.ticketId === '') return;
+    this.visibleSupportSurface = surface;
+    if (!this.foregrounded) return;
+    await this.writeVisibleSupportSurface(surface);
+  }
+
+  async clearVisibleSupportSurface(): Promise<void> {
+    this.visibleSupportSurface = null;
+    await this.clearRemoteVisibleSupportSurface();
+  }
+
+  private async writeVisibleSupportSurface(surface: SupportSurface): Promise<void> {
+    try {
+      const api = await this.ensureReady();
+      const gen = this.generation;
+      await this.serializeSurfaceMutation(async () => {
+        if (gen !== this.generation || api !== this.api || !this.foregrounded) return;
+        await api.setVisibleSupportSurface(surface);
+      });
+    } catch {
+      this.emitDiagnostic(
+        'info',
+        'support_visibility_unavailable',
+        'support visibility lease was not updated',
+      );
+    }
+  }
+
+  private async clearRemoteVisibleSupportSurface(): Promise<void> {
+    const api = this.api;
+    if (api == null) return;
+    const gen = this.generation;
+    try {
+      await this.serializeSurfaceMutation(async () => {
+        if (gen !== this.generation || api !== this.api) return;
+        await api.clearVisibleSupportSurface();
+      });
+    } catch {
+      // Lease expiry plus the bounded server fallback make this fail-safe.
+    }
+  }
+
+  private serializeSurfaceMutation(action: () => Promise<void>): Promise<void> {
+    const next = this.surfaceMutationTail.then(action);
+    this.surfaceMutationTail = next.catch(() => {});
+    return next;
   }
 
   private currentPushPayload(data: Record<string, unknown>): ClarioPushPayload | null {
@@ -2061,6 +2146,8 @@ export class ClarioDeskCore {
     boot.then(
       () => {
         this.transport?.wake();
+        const surface = this.visibleSupportSurface;
+        if (surface != null && this.foregrounded) void this.writeVisibleSupportSurface(surface);
         void this.flushOutbox();
       },
       () => {},
@@ -2071,6 +2158,9 @@ export class ClarioDeskCore {
     if (this.api == null) return;
     // Stop asserting presence the instant we leave the foreground.
     this.stopHeartbeat();
+    // Stop suppressing alerts immediately, while retaining the desired local
+    // route so foregrounding can restore its short-lived lease.
+    void this.clearRemoteVisibleSupportSurface();
     // Hold the socket for a quick app flip; tear it down only if still
     // backgrounded when the grace timer fires.
     if (this.graceTimer == null) {
@@ -2163,6 +2253,45 @@ export class ClarioDeskCore {
         });
         break;
     }
+    const deliveryId = json.deliveryId;
+    const ticketId = (json.ticket as Record<string, unknown> | undefined)?.id;
+    if (typeof deliveryId === 'string' && deliveryId !== '' && typeof ticketId === 'string') {
+      this.scheduleVisibilityAck(deliveryId, ticketId);
+    }
+  }
+
+  private scheduleVisibilityAck(deliveryId: string, ticketId: string): void {
+    if (
+      !this.foregrounded ||
+      !this.surfaceMatchesTicket(this.visibleSupportSurface, ticketId) ||
+      this.visibilityAcksInFlight.has(deliveryId)
+    ) {
+      return;
+    }
+    this.visibilityAcksInFlight.add(deliveryId);
+    const afterFrame = (callback: () => void) => {
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => callback());
+      else setTimeout(callback, 0);
+    };
+    afterFrame(() => {
+      if (!this.foregrounded || !this.surfaceMatchesTicket(this.visibleSupportSurface, ticketId)) {
+        this.visibilityAcksInFlight.delete(deliveryId);
+        return;
+      }
+      const api = this.api;
+      if (api == null) {
+        this.visibilityAcksInFlight.delete(deliveryId);
+        return;
+      }
+      void api.acknowledgeVisibleDelivery(deliveryId).then(
+        () => this.visibilityAcksInFlight.delete(deliveryId),
+        () => this.visibilityAcksInFlight.delete(deliveryId),
+      );
+    });
+  }
+
+  private surfaceMatchesTicket(surface: SupportSurface | null, ticketId: string): boolean {
+    return surface?.kind === 'inbox' || (surface?.kind === 'ticket' && surface.ticketId === ticketId);
   }
 
   /**

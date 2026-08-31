@@ -53,7 +53,19 @@ export interface ClarioPushPayload {
   readonly deviceId: string;
   readonly identityEpoch: number;
   readonly eventNonce: string;
+  /** Opaque signed-resolution handle; never a ticket/message/customer id. */
+  readonly deliveryId?: string;
 }
+
+/** The exact support route currently visible on this installation. */
+export type SupportSurface =
+  | { readonly kind: 'inbox' }
+  | { readonly kind: 'ticket'; readonly ticketId: string };
+
+/** Authenticated notification destination returned by the signed resolver. */
+export type ClarioPushTarget =
+  | { readonly kind: 'inbox' }
+  | { readonly kind: 'ticket'; readonly ticketId: string };
 
 /**
  * Parse the exact privacy-safe v3 envelope. It deliberately contains no
@@ -66,6 +78,7 @@ export function tryParsePushPayload(data: Record<string, unknown>): ClarioPushPa
   const identityEpoch =
     typeof rawEpoch === 'number' ? rawEpoch : typeof rawEpoch === 'string' ? Number(rawEpoch) : NaN;
   const eventNonce = data.eventNonce;
+  const deliveryId = data.deliveryId;
   if (
     typeof deviceId !== 'string' ||
     deviceId === '' ||
@@ -81,13 +94,13 @@ export function tryParsePushPayload(data: Record<string, unknown>): ClarioPushPa
     deviceId,
     identityEpoch,
     eventNonce,
+    ...(typeof deliveryId === 'string' && deliveryId !== '' ? { deliveryId } : {}),
   };
 }
 
 /**
- * Non-replay one-shot emitter for "open this ticket" events from a notification
- * tap. Unlike the data subjects this does NOT replay to late subscribers — a tap
- * is a discrete navigation intent, not retained state.
+ * Reserved non-replay navigation emitter. The privacy-safe identity-v3 push
+ * carries no ticket id, so current generic invalidations do not emit here.
  */
 export class PushOpenedEmitter {
   private readonly listeners = new Set<(ticketId: string) => void>();

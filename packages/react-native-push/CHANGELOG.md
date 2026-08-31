@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- No provider-code changes. Version aligned with
+  `@clariodesk/react-native` 0.3.0 so Firebase token registration and the
+  attention-aware core install as a matched pair.
+
 ## 0.2.0
 
 - No functional changes. Version aligned with `@clariodesk/react-native` 0.2.0

@@ -130,6 +130,27 @@ export function ClarioDeskProvider({
   const top = state.stack[state.stack.length - 1];
   const canPop = state.stack.length > 1;
 
+  // Attention-aware push: only the exact top-most support route may suppress
+  // an OS alert. Non-support forms/board routes deliberately clear the hint.
+  useEffect(() => {
+    if (!state.visible || top == null) {
+      void ClarioDesk.clearVisibleSupportSurface();
+    } else if (top.name === 'inbox') {
+      void ClarioDesk.setVisibleSupportSurface({ kind: 'inbox' });
+    } else if (top.name === 'thread') {
+      void ClarioDesk.setVisibleSupportSurface({ kind: 'ticket', ticketId: top.ticketId });
+    } else {
+      void ClarioDesk.clearVisibleSupportSurface();
+    }
+  }, [state.visible, top]);
+
+  useEffect(
+    () => () => {
+      void ClarioDesk.clearVisibleSupportSurface();
+    },
+    [],
+  );
+
   const ctx: ClarioDeskUiContext = useMemo(
     () => ({
       theme: resolvedTheme,
